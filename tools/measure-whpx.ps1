@@ -1,10 +1,11 @@
-# Runs the measurement kernel ("make measure-iso" in WSL) in QEMU for Windows with the WHPX accelerator: WSL2 on
+﻿# Runs the measurement kernel ("make measure-iso" in WSL) in QEMU for Windows with the WHPX accelerator: WSL2 on
 # Windows 10 has no nested virtualization, so QEMU inside it can only emulate (TCG).
 # Needs QEMU for Windows and the Windows feature "Windows Hypervisor Platform" (HypervisorPlatform). BIOS boot only:
 # the UEFI firmware of QEMU for Windows needs pflash drives, and the measurements do not need UEFI.
 # Usage, from Windows PowerShell: tools\measure-whpx.ps1 [-Cpus 7] [-Memory 4G] [-Timeout 3600] [-Expect "..."]
 # The ISO is copied to a local folder (QEMU reads \\wsl.localhost slowly); the tables go to build\measure\results.md,
 # the whole serial log to build\measure\serial-whpx.log. Exit code 0 only when the expected line was printed.
+# Saved as UTF-8 with a BOM: Windows PowerShell 5.1 reads a script without one in the ANSI code page.
 param(
     [int]$Cpus = 7,
     [string]$Memory = "4G",
@@ -80,3 +81,4 @@ if($result -ne "pass")
     $lines | Select-Object -Last 30
     exit 1
 }
+exit 0

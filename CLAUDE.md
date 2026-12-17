@@ -28,7 +28,11 @@
 - `make test-cpus` — 1 і 16 ядер (типово тести йдуть на 4; `BOOT_TEST_CPUS`).
 - `make measure` — вимірювання HandleGC (`measure.h`) у `build/measure/results.md`; під TCG цифри перевіряють лише
   вимірювання. Справжні — `make measure-iso`, потім у Windows `tools\measure-whpx.ps1` (QEMU для Windows з WHPX, лише
-  BIOS; ядро бачить гіпервізор, TSC «не invariant»). Міряти на вільній машині, результати — `docs/results/`.
+  BIOS; ядро бачить гіпервізор, TSC «не invariant»). `MEASURE_PARTS` — бітова маска розділів (`measure.c`), зміна
+  `MEASURE_*` перезбирає ядро (`build/*/extra-cflags`). Міряти на вільній машині: стороннє навантаження змінює цифри на
+  десятки відсотків. Порівнювати з прототипом, запущеним того самого дня. Результати — `docs/results/`.
+- Пуш: у WSL немає credential helper для HTTPS, `git push` там чекає на логін. Пушити Windows git'ом:
+  `git -c safe.directory='*' push` у `\\wsl.localhost\Ubuntu-24.04\home\tissle\plurality`.
 - `make limine` — бінарний реліз Limine у `third_party/limine` (версія — `LIMINE_VERSION` у `Makefile`; каталог не в git).
 
 ## Стиль коду
@@ -36,7 +40,8 @@
 - C17, freestanding: без libc, без SSE/FPU у ядрі (`-mgeneral-regs-only`), без red zone, `-mcmodel=kernel`.
 - Дужки з нового рядка; `if(`/`while(`/`for(` без пробілу — як у прототипі.
 - Заголовки — `kernel/include/plurality/`, джерела — `kernel/src/`; залежне від архітектури — у підкаталогах `x86_64/`.
-  Файли — LF, UTF-8 без BOM.
+  Файли — LF, UTF-8 без BOM; виняток — скрипти PowerShell (`tools/*.ps1`): з BOM, бо Windows PowerShell 5.1 без нього
+  читає їх у кодовій сторінці ANSI.
 - Самоперевірки (`selftest.c`) виконуються на кожному завантаженні до того, як від перевіреної частини щось залежить;
   невдача — `panic`, і `make test` її бачить. Очікуваний виняток — через `exception_expect(vector, skip)`.
 - Фізична пам'ять — `pmm.h` (кадри 4 КіБ і 2 МіБ, 0 = немає пам'яті); доступ до фізичної адреси — `phys_to_virt` (HHDM).
