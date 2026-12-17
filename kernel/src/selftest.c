@@ -8,8 +8,11 @@
 #include <plurality/memory.h>
 #include <plurality/pmm.h>
 #include <plurality/print.h>
+#include <plurality/safepoint.h>
+#include <plurality/sched.h>
 #include <plurality/selftest.h>
 #include <plurality/smp.h>
+#include <plurality/spinlock.h>
 #include <plurality/string.h>
 #include <plurality/time.h>
 #include <plurality/vmm.h>
@@ -483,6 +486,203 @@ void selftest_smp(void)
     kprintf("Self-test: SMP ok (%u CPU(s): calls, ticks, TLB shootdown)\n", count);
 }
 
+enum { SCHED_THREADS = 8 };
+
+static uint32_t ran_on[SCHED_THREADS];
+static volatile bool stop_spinning;
+static volatile uint64_t spin_counters[2];
+
+static void record_cpu(void *argument)
+{
+    ran_on[(uint64_t)argument] = cpu_current()->index;
+}
+
+static void spin(void *argument)
+{
+    volatile uint64_t *counter = argument;
+    while(!stop_spinning)
+    {
+        (*counter)++;
+    }
+}
+
+static uint64_t worst_wake_latency;
+
+/* High priority: sleeps and measures how late it wakes, while a normal thread spins on the same CPU */
+static void wake_latency(void *argument)
+{
+    (void)argument;
+    for(int round = 0; round < 10; round++)
+    {
+        uint64_t deadline = time_now_ns() + 2000000;
+        thread_sleep_ns(2000000);
+        uint64_t late = time_now_ns() - deadline;
+        if(late > worst_wake_latency)
+        {
+            worst_wake_latency = late;
+        }
+    }
+}
+
+static bool access_was_preempted;
+
+/* Spins 10 ms (two quanta) inside an object access while another thread is ready on the same CPU */
+static void long_access(void *argument)
+{
+    volatile uint64_t *other = argument;
+    object_access_begin();
+    uint64_t before = *other;
+    uint64_t end = time_now_ns() + 10000000;
+    while(time_now_ns() < end)
+    {
+        cpu_pause();
+    }
+    access_was_preempted = *other != before;
+    object_access_end();
+}
+
+/* Safepoint scenario */
+static volatile bool mutators_stop;
+static volatile bool access_go;
+static volatile bool access_inside;
+static volatile bool access_finished;
+
+static void polling_mutator(void *argument)
+{
+    (void)argument;
+    while(!mutators_stop)
+    {
+        safepoint_poll();
+        cpu_pause();
+    }
+}
+
+static void sleeping_mutator(void *argument)
+{
+    (void)argument;
+    thread_sleep_ns(200000000);
+}
+
+static void accessing_mutator(void *argument)
+{
+    (void)argument;
+    while(!access_go)
+    {
+        safepoint_poll();
+        cpu_pause();
+    }
+    object_access_begin();
+    access_inside = true;
+    uint64_t end = time_now_ns() + 20000000;
+    while(time_now_ns() < end)
+    {
+        cpu_pause();
+    }
+    access_finished = true;
+    object_access_end();
+    while(!mutators_stop)
+    {
+        safepoint_poll();
+        cpu_pause();
+    }
+}
+
+static uint64_t safepoint_idle_wait_ns;
+static uint64_t safepoint_access_wait_ns;
+static bool safepoint_saw_finished;
+
+static void gc_thread(void *argument)
+{
+    (void)argument;
+    /* The sleeping mutator is not running: the GC must not wait for it */
+    thread_sleep_ns(5000000);
+    uint64_t start = time_now_ns();
+    safepoint_wait(safepoint_epoch_advance());
+    safepoint_idle_wait_ns = time_now_ns() - start;
+
+    /* A mutator inside an object access is never preempted, so the GC waits for the end of the access */
+    access_go = true;
+    while(!access_inside)
+    {
+        thread_sleep_ns(1000000);
+    }
+    start = time_now_ns();
+    safepoint_wait(safepoint_epoch_advance());
+    safepoint_access_wait_ns = time_now_ns() - start;
+    safepoint_saw_finished = access_finished;
+}
+
+void selftest_sched(void)
+{
+    uint32_t count = cpu_count();
+    uint32_t other = count > 1 ? 1 : 0;
+
+    /* Threads on every CPU */
+    struct thread *threads[SCHED_THREADS];
+    for(uint64_t index = 0; index < SCHED_THREADS; index++)
+    {
+        threads[index] = thread_create("record", record_cpu, (void *)index, THREAD_PRIORITY_NORMAL,
+            (uint32_t)(index % count), 0);
+    }
+    for(int index = 0; index < SCHED_THREADS; index++)
+    {
+        thread_join(threads[index]);
+        check(ran_on[index] == index % count, "a thread runs on its CPU");
+    }
+
+    /* The timer preempts: two threads that never yield both run on one CPU */
+    stop_spinning = false;
+    struct thread *first = thread_create("spin", spin, (void *)&spin_counters[0], THREAD_PRIORITY_NORMAL, other, 0);
+    struct thread *second = thread_create("spin", spin, (void *)&spin_counters[1], THREAD_PRIORITY_NORMAL, other, 0);
+    uint64_t start = time_now_ns();
+    thread_sleep_ns(30000000);
+    check(time_now_ns() - start >= 30000000, "thread_sleep_ns sleeps at least the time");
+    uint64_t counts[2] = { spin_counters[0], spin_counters[1] };
+    check(counts[0] > 0 && counts[1] > 0, "the timer preempts a thread that never yields");
+
+    /* A high-priority thread preempts a spinning normal one as soon as it wakes */
+    struct thread *latency = thread_create("latency", wake_latency, NULL, THREAD_PRIORITY_HIGH, other, 0);
+    thread_join(latency);
+    check(worst_wake_latency < 3000000, "a high-priority thread wakes within a tick");
+
+    /* No preemption inside an object access: the other spinner stands still for two quanta */
+    struct thread *access = thread_create("access", long_access, (void *)&spin_counters[0], THREAD_PRIORITY_NORMAL,
+        other, 0);
+    thread_join(access);
+    check(!access_was_preempted, "an object access is not preempted");
+    stop_spinning = true;
+    thread_join(first);
+    thread_join(second);
+
+    /* Safepoints: mutators on different CPUs, the GC thread with high priority */
+    uint32_t polling_cpu = 1 % count;
+    uint32_t access_cpu = 2 % count;
+    struct thread *mutators[3] =
+    {
+        thread_create("poll", polling_mutator, NULL, THREAD_PRIORITY_NORMAL, polling_cpu, THREAD_MUTATOR),
+        thread_create("sleep", sleeping_mutator, NULL, THREAD_PRIORITY_NORMAL, polling_cpu, THREAD_MUTATOR),
+        thread_create("access", accessing_mutator, NULL, THREAD_PRIORITY_NORMAL, access_cpu, THREAD_MUTATOR),
+    };
+    struct thread *gc = thread_create("gc", gc_thread, NULL, THREAD_PRIORITY_HIGH, 3 % count, 0);
+    thread_join(gc);
+    mutators_stop = true;
+    for(int index = 0; index < 3; index++)
+    {
+        thread_join(mutators[index]);
+    }
+    check(safepoint_idle_wait_ns < 2000000, "the GC does not wait for a sleeping mutator");
+    check(safepoint_saw_finished, "the GC waits for the end of an object access");
+
+    uint64_t switches = 0;
+    for(uint32_t index = 0; index < count; index++)
+    {
+        switches += cpu_get(index)->context_switches;
+    }
+    kprintf("Self-test: scheduler ok (preemption, sleep, wake of a high priority %lu us late, safepoint wait %lu us "
+        "idle / %lu us behind an object access; %lu switches)\n", worst_wake_latency / 1000,
+        safepoint_idle_wait_ns / 1000, safepoint_access_wait_ns / 1000, switches);
+}
+
 /* Recursion that the compiler cannot turn into a loop: every frame keeps a buffer alive */
 __attribute__((noinline)) static uint64_t overflow_stack(uint64_t depth)
 {
@@ -531,6 +731,14 @@ void selftest_crash(int kind)
             kprintf("Crash test: an interrupt without a handler\n");
             __asm__ volatile("int $0x41");
             break;
+        case 7:
+        {
+            kprintf("Crash test: yield while a spinlock is held\n");
+            static struct spinlock held = SPINLOCK_INIT;
+            spinlock_lock(&held);
+            thread_yield();
+            break;
+        }
         default:
             panic("unknown crash test %d", kind);
     }

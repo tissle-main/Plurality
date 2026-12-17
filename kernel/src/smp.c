@@ -7,6 +7,7 @@
 #include <plurality/kheap.h>
 #include <plurality/kstack.h>
 #include <plurality/print.h>
+#include <plurality/sched.h>
 #include <plurality/smp.h>
 #include <plurality/spinlock.h>
 #include <plurality/time.h>
@@ -198,10 +199,7 @@ void smp_ap_main(struct cpu *cpu)
     time_start_tick();
 
     __atomic_store_n(&cpu->online, true, __ATOMIC_RELEASE);
-    for(;;)
-    {
-        cpu_wait_for_interrupt();
-    }
+    sched_run_idle();
 }
 
 static struct cpu *prepare_cpu(uint32_t index, uint32_t apic_id)

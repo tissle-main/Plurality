@@ -6,6 +6,7 @@
 
 #include <limine.h>
 
+#include <plurality/spinlock.h>
 #include <plurality/x86_64/gdt.h>
 
 /*
@@ -15,19 +16,38 @@
  */
 
 #define MAX_CPUS 64
+#define THREAD_PRIORITY_COUNT 2
+
+struct thread;
 
 struct cpu
 {
     struct cpu *self;               /* %gs:0, so cpu_current is one load */
     uint64_t kernel_stack_top;      /* offset 8: read by the AP trampoline (smp.S) */
+    uint32_t preempt_count;         /* offset 16: spinlocks and object accesses held (spinlock.h) */
+    uint32_t need_resched;          /* offset 20: a switch is pending */
     uint32_t index;
     uint32_t apic_id;
     uint64_t ticks;                 /* timer ticks of this CPU; written only by it */
     bool online;
+
+    /* Scheduler (sched.c). Threads stay on their CPU: only it takes threads from its queues */
+    struct thread *current;
+    struct thread *idle;
+    struct thread *switch_prev;     /* the thread switched away from, for the code after the switch */
+    struct spinlock queue_lock;     /* irqsave: the timer and wakeups from other CPUs use the queues */
+    struct thread *ready_head[THREAD_PRIORITY_COUNT];
+    struct thread *ready_tail[THREAD_PRIORITY_COUNT];
+    struct thread *sleepers;
+    uint32_t quantum_left;
+    uint64_t context_switches;
+
     struct gdt_cpu gdt;
 };
 
 _Static_assert(offsetof(struct cpu, kernel_stack_top) == 8, "the AP trampoline reads the stack top at offset 8");
+_Static_assert(offsetof(struct cpu, preempt_count) == CPU_PREEMPT_COUNT_OFFSET, "spinlock.h reads the counter");
+_Static_assert(offsetof(struct cpu, need_resched) == CPU_NEED_RESCHED_OFFSET, "spinlock.h reads the flag");
 
 static inline struct cpu *cpu_current(void)
 {

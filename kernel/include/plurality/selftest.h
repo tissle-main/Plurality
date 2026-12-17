@@ -30,10 +30,17 @@ void selftest_time(void);
 void selftest_smp(void);
 
 /*
+ * Threads: run and join on every CPU, preemption by the timer, sleep, a high priority preempting at once, no preemption
+ * inside an object access, safepoints that do not wait for mutators which are not running
+ */
+void selftest_sched(void);
+
+/*
  * Built with -DPLURALITY_CRASH_TEST=N ("make test-crash"): crashes on purpose, to check that the kernel prints the dump
  * and stops instead of rebooting. 1: an unexpected #UD. 2: a page fault on an unmapped stack, which the CPU cannot
  * deliver on that stack: a double fault, handled on its own IST stack. 3: a double free of a physical frame. 4: an overflow of the kernel stack
  * into its guard page, again a double fault. 5: a double free in the kernel heap.
- * 6: an interrupt vector without a handler
+ * 6: an interrupt vector without a handler.
+ * 7: a thread yields while it holds a spinlock
  */
 void selftest_crash(int kind);

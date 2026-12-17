@@ -1,0 +1,96 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <plurality/smp.h>
+#include <plurality/spinlock.h>
+
+/*
+ * Kernel threads and the scheduler. Every CPU has its own run queues, one per priority, round-robin inside a priority;
+ * a higher priority preempts a lower one at once. Threads stay on the CPU they were created on (no migration yet).
+ * The timer preempts a thread after SCHED_QUANTUM_TICKS ticks, unless preemption is disabled (a spinlock held, or an
+ * object access, safepoint.h): then the switch waits until it is enabled again.
+ *
+ * Threads are joined to free them; a thread that is never joined keeps its stack and structure
+ */
+
+enum thread_priority
+{
+    THREAD_PRIORITY_NORMAL = 0,
+    THREAD_PRIORITY_HIGH = 1,       /* the GC thread */
+};
+
+enum thread_state
+{
+    THREAD_READY,
+    THREAD_RUNNING,
+    THREAD_BLOCKED,     /* waits for an event or sleeps */
+    THREAD_DEAD,
+};
+
+/* A mutator of HandleGC: the GC waits for it at safepoints (safepoint.h) */
+#define THREAD_MUTATOR 1u
+
+#define THREAD_ANY_CPU UINT32_MAX
+#define SCHED_QUANTUM_TICKS 5
+
+/* One-shot event: once signaled, every waiter and every later wait passes */
+struct event
+{
+    struct spinlock lock;
+    bool set;
+    struct thread *waiters;
+};
+
+#define EVENT_INIT { .lock = SPINLOCK_INIT, .set = false, .waiters = NULL }
+
+struct thread
+{
+    uint64_t saved_rsp;             /* while switched out */
+    struct thread *next;            /* run queue, sleepers or the waiters of an event */
+    struct thread *all_next;        /* every thread except the idle ones */
+    struct cpu *cpu;
+    enum thread_state state;
+    enum thread_priority priority;
+    uint32_t flags;
+    uint64_t id;
+    uint64_t wake_time;             /* sleeping: time_now_ns to wake at */
+    void (*entry)(void *argument);
+    void *argument;
+    uint64_t stack_top;
+    bool running;                   /* on its CPU now; read by safepoint_wait */
+    uint64_t safepoint_epoch;       /* the last epoch it polled */
+    struct event exited;
+    char name[24];
+};
+
+/* The calling context of the boot CPU becomes the thread "kmain"; each CPU gets an idle thread */
+void sched_init_boot(void);
+
+/* The calling context of a started CPU becomes its idle thread */
+__attribute__((noreturn)) void sched_run_idle(void);
+
+/* Called by the timer interrupt of every CPU */
+void sched_tick(void);
+
+/* A new ready thread on the CPU with the index (THREAD_ANY_CPU: the CPUs in turn). Panics if memory runs out */
+struct thread *thread_create(const char *name, void (*entry)(void *argument), void *argument,
+    enum thread_priority priority, uint32_t cpu_index, uint32_t flags);
+
+/* Waits for the thread to exit and frees it */
+void thread_join(struct thread *thread);
+
+__attribute__((noreturn)) void thread_exit(void);
+void thread_yield(void);
+
+/* Blocks for at least the time; wakes on a timer tick (1 ms resolution) */
+void thread_sleep_ns(uint64_t nanoseconds);
+
+static inline struct thread *thread_current(void)
+{
+    return cpu_current()->current;
+}
+
+void event_wait(struct event *event);
+void event_signal(struct event *event);

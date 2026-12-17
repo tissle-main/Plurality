@@ -34,6 +34,8 @@ enum
 
     /* Device interrupts. The local APIC delivers by priority class (vector / 16): the timer is above the devices */
     VECTOR_TIMER = 0xD0,
+    /* Another CPU made a thread ready here */
+    VECTOR_RESCHEDULE = 0xD8,
     /* Calls from other CPUs (smp_call_others, TLB shootdown): above the timer */
     VECTOR_CALL = 0xF0,
     /* The legacy PIC is remapped here and masked; only its spurious interrupts (IRQ 7 and 15) can still arrive */

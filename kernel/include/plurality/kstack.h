@@ -11,5 +11,8 @@
 /* Commits a new stack and returns its top (the initial RSP, aligned to 16). Panics if memory runs out */
 uint64_t kernel_stack_allocate(void);
 
+/* Returns a stack for reuse. It stays committed: creating a thread then costs no page table work */
+void kernel_stack_free(uint64_t stack_top);
+
 /* True if the address is inside some kernel stack slot, the guard page included */
 int kernel_stack_contains(uint64_t address);

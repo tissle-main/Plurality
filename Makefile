@@ -115,6 +115,9 @@ test-crash:
 	$(MAKE) BUILD=$(BUILD)/crash6 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=6 iso
 	BOOT_TEST_EXPECT="PANIC: stopped after Unexpected interrupt" BOOT_TEST_FAIL="Plurality: boot complete" \
 		tools/boot-test.sh $(BUILD)/crash6/plurality.iso bios
+	$(MAKE) BUILD=$(BUILD)/crash7 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=7 iso
+	BOOT_TEST_EXPECT="PANIC: sched: switch with preemption disabled" BOOT_TEST_FAIL="Plurality: boot complete" \
+		tools/boot-test.sh $(BUILD)/crash7/plurality.iso bios
 
 clean:
 	rm -rf $(BUILD)

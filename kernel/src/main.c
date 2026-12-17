@@ -8,6 +8,7 @@
 #include <plurality/memory.h>
 #include <plurality/pmm.h>
 #include <plurality/print.h>
+#include <plurality/sched.h>
 #include <plurality/selftest.h>
 #include <plurality/serial.h>
 #include <plurality/smp.h>
@@ -161,6 +162,7 @@ __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
 {
     apic_init();
     time_init();
+    sched_init_boot();
     interrupts_enable();
     smp_start(mp_request.response);
 
@@ -180,6 +182,7 @@ __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
     selftest_kheap();
     selftest_time();
     selftest_smp();
+    selftest_sched();
 
 #ifdef PLURALITY_CRASH_TEST
     /* After every part a crash test may use */
@@ -187,17 +190,19 @@ __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
 #endif
 
     kprintf("Plurality: boot complete\n");
-    cpu_halt_forever();
+    /* CPU 0 goes on with its idle thread and whatever threads it has */
+    thread_exit();
 }
 
 /* Entry point: Limine jumps here in long mode, on its own stack, with the requests answered */
 void kmain(void)
 {
     serial_init();
+    /* Before any lock: spinlocks count through the GS base */
+    cpu_init_boot();
     kprintf("\nPlurality: kernel started\n");
 
     /* First, so that any fault below prints a dump instead of a triple fault and a reboot */
-    cpu_init_boot();
     idt_init();
     selftest_exceptions();
 

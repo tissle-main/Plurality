@@ -3,6 +3,7 @@
 
 #include <plurality/io.h>
 #include <plurality/print.h>
+#include <plurality/sched.h>
 #include <plurality/smp.h>
 #include <plurality/time.h>
 #include <plurality/x86_64/apic.h>
@@ -100,6 +101,8 @@ static void timer_tick(struct interrupt_frame *frame)
     struct cpu *cpu = cpu_current();
     __atomic_store_n(&cpu->ticks, cpu->ticks + 1, __ATOMIC_RELEASE);
     apic_eoi();
+    /* After the EOI: the tick may switch to a thread that runs long before this handler returns */
+    sched_tick();
 }
 
 bool time_tsc_invariant(void)
