@@ -31,8 +31,9 @@
   BIOS; ядро бачить гіпервізор, TSC «не invariant»). `MEASURE_PARTS` — бітова маска розділів (`measure.c`), зміна
   `MEASURE_*` перезбирає ядро (`build/*/extra-cflags`). Міряти на вільній машині: стороннє навантаження змінює цифри на
   десятки відсотків. Порівнювати з прототипом, запущеним того самого дня. Результати — `docs/results/`.
-- Пуш: у WSL немає credential helper для HTTPS, `git push` там чекає на логін. Пушити Windows git'ом:
-  `git -c safe.directory='*' push` у `\\wsl.localhost\Ubuntu-24.04\home\tissle\plurality`.
+- Пуш: у WSL немає credential helper для HTTPS, `git push` там чекає на логін. Комітити в WSL, а пушити Windows git'ом:
+  `git -c safe.directory='*' push` у `\\wsl.localhost\Ubuntu-24.04\home\tissle\plurality`. Не комітити Windows git'ом:
+  він не бачить права файлів і знімає біт виконання зі скриптів `tools/`.
 - `make limine` — бінарний реліз Limine у `third_party/limine` (версія — `LIMINE_VERSION` у `Makefile`; каталог не в git).
 
 ## Стиль коду
