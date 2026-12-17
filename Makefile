@@ -31,7 +31,7 @@ OBJECTS := $(patsubst kernel/src/%,$(BUILD)/obj/%.o,$(SOURCES))
 QEMU := qemu-system-x86_64
 QEMU_FLAGS := -M q35 -m 512M -smp 4 -no-reboot -no-shutdown
 
-.PHONY: all iso limine run run-uefi test test-crash test-large-memory test-cpus clean distclean
+.PHONY: all iso limine run run-uefi test test-crash test-large-memory test-cpus measure clean distclean
 
 all: $(ISO)
 
@@ -94,6 +94,23 @@ test-large-memory: $(ISO)
 test-cpus: $(ISO)
 	BOOT_TEST_CPUS=1 tools/boot-test.sh $(ISO) bios
 	BOOT_TEST_CPUS=16 BOOT_TEST_TIMEOUT=60 tools/boot-test.sh $(ISO) uefi $(OVMF)
+
+# Measurements of HandleGC (measure.h): a kernel built with PLURALITY_MEASURE prints Markdown tables to the serial log,
+# collected into $(BUILD)/measure/results.md. Under QEMU without hardware acceleration (TCG) the numbers only check the
+# harness; MEASURE_QEMU_ARGS="-accel kvm -cpu host" where KVM is available
+MEASURE_CPUS ?= 4
+MEASURE_MEMORY ?= 4G
+MEASURE_STEP_MS ?= 2000
+MEASURE_TIMEOUT ?= 1800
+MEASURE_QEMU_ARGS ?=
+measure:
+	$(MAKE) BUILD=$(BUILD)/measure EXTRA_CFLAGS="-DPLURALITY_MEASURE -DPLURALITY_MEASURE_STEP_MS=$(MEASURE_STEP_MS)" iso
+	BOOT_TEST_EXPECT="Plurality: measure complete" BOOT_TEST_TIMEOUT=$(MEASURE_TIMEOUT) BOOT_TEST_CPUS=$(MEASURE_CPUS) \
+		BOOT_TEST_MEMORY=$(MEASURE_MEMORY) BOOT_TEST_QEMU_ARGS="$(MEASURE_QEMU_ARGS)" \
+		tools/boot-test.sh $(BUILD)/measure/plurality.iso uefi $(OVMF)
+	sed 's/\x1b\[[0-9;=]*[A-Za-z]//g' $(BUILD)/measure/serial-uefi.log | tr -d '\r' \
+		| sed -n '/^=== measure begin/,/^=== measure end/{/^===/d;p}' > $(BUILD)/measure/results.md
+	@echo "Results: $(BUILD)/measure/results.md"
 
 # Kernels that crash on purpose (see selftest_crash): each must print the dump and stop instead of rebooting
 test-crash:

@@ -20,6 +20,47 @@
  * One runtime at a time: its spaces have fixed addresses (layout.h)
  */
 
+/*
+ * Counters for the measurements (GCStatistics of the prototype). Always on, only on the paths of the GC and of the
+ * waits for it, never on an object access. Written by the GC thread, except the backpressure counters
+ */
+#define HGC_HISTOGRAM_BUCKETS 40    /* bucket b: values in [2^(b-1), 2^b), bucket 0: zero */
+
+enum hgc_phase
+{
+    HGC_PHASE_REGIONS,      /* evacuation of retired regions */
+    HGC_PHASE_HANDLES,      /* handle table collection */
+    HGC_PHASE_DECOMMIT,
+    HGC_PHASE_COMPACTION,   /* of the global heap */
+    HGC_PHASE_COUNT,
+};
+
+struct hgc_statistics
+{
+    uint64_t cycles;
+    uint64_t busy_ns;
+    uint64_t phase_ns[HGC_PHASE_COUNT];
+    uint64_t moved_bytes;
+    uint64_t moved_objects;
+    uint64_t regions_freed;
+    uint64_t region_failures;               /* no space at the top of the global heap for the alive objects */
+    uint64_t safepoint_waits;
+    uint64_t safepoint_wait_ns;
+    uint64_t safepoint_wait_max_ns;
+    uint64_t safepoint_histogram[HGC_HISTOGRAM_BUCKETS];
+    uint64_t backpressure_waits;            /* mutators that waited for the GC */
+    uint64_t handle_table_waits;            /* of them: for a free chunk of handles */
+    uint64_t backpressure_wait_ns;
+};
+
+extern struct hgc_statistics hgc_statistics;
+
+static inline uint32_t hgc_histogram_bucket(uint64_t value)
+{
+    uint32_t bucket = value == 0 ? 0 : 64 - (uint32_t)__builtin_clzll(value);
+    return bucket < HGC_HISTOGRAM_BUCKETS ? bucket : HGC_HISTOGRAM_BUCKETS - 1;
+}
+
 /* Handle word */
 #define HGC_ADDRESS_MASK ((uint64_t)0x00007FFFFFFFFFFF)
 #define HGC_USAGE_COUNT_MASK ((uint64_t)0x3FFF800000000000)

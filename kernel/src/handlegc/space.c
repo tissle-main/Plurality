@@ -288,6 +288,7 @@ static bool allocate_handle(struct hgc_hardware_thread *self, void *object, uint
             return false;
         }
         freed_mark = hgc_freed_chunk_count();
+        __atomic_add_fetch(&hgc_statistics.handle_table_waits, 1, __ATOMIC_RELAXED);
         hgc_wait_for_cycle(self);
         waited = true;
     }

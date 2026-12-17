@@ -5,6 +5,7 @@
 
 #include <plurality/io.h>
 #include <plurality/kstack.h>
+#include <plurality/measure.h>
 #include <plurality/memory.h>
 #include <plurality/pmm.h>
 #include <plurality/print.h>
@@ -188,6 +189,10 @@ __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
 #ifdef PLURALITY_CRASH_TEST
     /* After every part a crash test may use */
     selftest_crash(PLURALITY_CRASH_TEST);
+#endif
+
+#ifdef PLURALITY_MEASURE
+    measure_all();
 #endif
 
     kprintf("Plurality: boot complete\n");

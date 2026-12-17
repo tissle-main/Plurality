@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boots the image in QEMU without a window and checks the serial log.
 # Usage: tools/boot-test.sh <iso> bios|uefi [ovmf]. BOOT_TEST_MEMORY sets the memory of the machine (default 512M),
-# BOOT_TEST_CPUS the CPU count (default 4)
+# BOOT_TEST_CPUS the CPU count (default 4), BOOT_TEST_QEMU_ARGS more arguments of QEMU (for example "-accel kvm -cpu host")
 # Passes when the log has BOOT_TEST_EXPECT (default "Plurality: boot complete"). Fails on BOOT_TEST_FAIL (default
 # "PANIC"), on any other panic, or after the timeout.
 set -u
@@ -19,6 +19,10 @@ log=$(dirname "$iso")/serial-$firmware.log
 arguments=(-M q35 -m "$memory" -smp "$cpus" -no-reboot -display none -cdrom "$iso" -serial "file:$log")
 if [ "$firmware" = uefi ]; then
     arguments+=(-bios "$ovmf")
+fi
+if [ -n "${BOOT_TEST_QEMU_ARGS:-}" ]; then
+    read -r -a extra <<< "$BOOT_TEST_QEMU_ARGS"
+    arguments+=("${extra[@]}")
 fi
 
 rm -f "$log"

@@ -16,6 +16,14 @@
  * the allocation heap to the top of the global heap, and compacts the global heap
  */
 
+struct hgc_statistics hgc_statistics;
+
+/* A counter of the GC thread: one writer, read by the measurements on other CPUs */
+static void add_statistic(uint64_t *counter, uint64_t value)
+{
+    __atomic_store_n(counter, *counter + value, __ATOMIC_RELAXED);
+}
+
 static struct thread *gc_owner;         /* the only thread allowed to run the GC; NULL until the first call */
 static uint64_t reclaim_count;          /* a region freed or the global heap shrunk */
 static uint64_t freed_chunk_count;
@@ -42,6 +50,7 @@ void hgc_gc_reset(void)
     free_space_window_start = 0;
     started_cycles = 0;
     completed_cycles = 0;
+    memset(&hgc_statistics, 0, sizeof(hgc_statistics));
     cycle_requested = 0;
     gc_stop_requested = false;
 }
@@ -70,7 +79,16 @@ uint64_t hgc_freed_chunk_count(void)
 
 void hgc_wait_for_safepoints(void)
 {
+    uint64_t start = time_now_ns();
     safepoint_wait(safepoint_epoch_advance());
+    uint64_t waited = time_now_ns() - start;
+    add_statistic(&hgc_statistics.safepoint_waits, 1);
+    add_statistic(&hgc_statistics.safepoint_wait_ns, waited);
+    add_statistic(&hgc_statistics.safepoint_histogram[hgc_histogram_bucket(waited)], 1);
+    if(waited > hgc_statistics.safepoint_wait_max_ns)
+    {
+        __atomic_store_n(&hgc_statistics.safepoint_wait_max_ns, waited, __ATOMIC_RELAXED);
+    }
 }
 
 /* Deleted by the mutators minus removed by compaction: exact when no mutator runs, a hint while they do */
@@ -166,6 +184,8 @@ static bool try_move_object(struct hgc_object_header *header, uint8_t *destinati
         __atomic_and_fetch(&((struct hgc_object_header *)destination)->raw, ~HGC_OBJECT_ALIVE, __ATOMIC_RELEASE);
         return false;
     }
+    add_statistic(&hgc_statistics.moved_bytes, length);
+    add_statistic(&hgc_statistics.moved_objects, 1);
     return true;
 }
 
@@ -246,6 +266,7 @@ bool hgc_collect_allocation_region(struct hgc_region_header *region)
     if(hgc_free_space() < live_bytes)
     {
         hgc_unlock_heaps();
+        add_statistic(&hgc_statistics.region_failures, 1);
         return false;
     }
     uint8_t *reservation = hgc_global_heap_top();
@@ -299,6 +320,7 @@ bool hgc_collect_allocation_region(struct hgc_region_header *region)
     hgc_set_region_state(region, HGC_REGION_FREE);
     __atomic_add_fetch(&reclaim_count, 1, __ATOMIC_RELEASE);
     __atomic_sub_fetch(&globals->retired_region_count, 1, __ATOMIC_RELEASE);
+    add_statistic(&hgc_statistics.regions_freed, 1);
     if(hgc_return_edge_regions())
     {
         /* Mutators with a stale region count may still read the headers of the returned regions */
@@ -452,19 +474,33 @@ bool hgc_decommit_free_space_now(void)
 
 /* Cycle */
 
+/* Adds the time since *mark to the phase and moves the mark */
+static void end_phase(enum hgc_phase phase, uint64_t *mark)
+{
+    uint64_t now = time_now_ns();
+    add_statistic(&hgc_statistics.phase_ns[phase], now - *mark);
+    *mark = now;
+}
+
 void hgc_run_cycle(void)
 {
+    uint64_t mark = time_now_ns();
     hgc_collect_allocation_heap();
+    end_phase(HGC_PHASE_REGIONS, &mark);
     hgc_decommit_free_regions();
     hgc_decommit_free_space_now();
+    end_phase(HGC_PHASE_DECOMMIT, &mark);
     hgc_collect_handle_table();
+    end_phase(HGC_PHASE_HANDLES, &mark);
     uint64_t size = __atomic_load_n(&hgc.globals->global_heap_size, __ATOMIC_ACQUIRE);
     uint64_t dead = hgc_global_heap_dead_bytes();
     bool behind = __atomic_load_n(&hgc.globals->retired_region_count, __ATOMIC_ACQUIRE) > 0;
     if(dead > 0 && (behind || dead > size / 100 * hgc.config.global_heap_dead_percent))
     {
         hgc_collect_global_heap();
+        end_phase(HGC_PHASE_COMPACTION, &mark);
         hgc_collect_allocation_heap();
+        end_phase(HGC_PHASE_REGIONS, &mark);
     }
 }
 
@@ -482,7 +518,10 @@ static void gc_thread_main(void *argument)
     {
         __atomic_store_n(&cycle_requested, 0, __ATOMIC_RELEASE);
         __atomic_add_fetch(&started_cycles, 1, __ATOMIC_SEQ_CST);
+        uint64_t start = time_now_ns();
         hgc_run_cycle();
+        add_statistic(&hgc_statistics.busy_ns, time_now_ns() - start);
+        add_statistic(&hgc_statistics.cycles, 1);
         __atomic_add_fetch(&completed_cycles, 1, __ATOMIC_SEQ_CST);
         waitqueue_wake_all(&progress);
         waitqueue_wait(&requests, cycle_requested_or_stop, NULL, (uint64_t)hgc.config.gc_idle_wait_ms * 1000000);
@@ -554,10 +593,13 @@ static void wait_for_gc(struct hgc_hardware_thread *self, int64_t retired_limit)
     (void)self;
     /* A full cycle that starts after this request: the one in progress may have passed the region already */
     struct cycle_wait wait = { __atomic_load_n(&started_cycles, __ATOMIC_SEQ_CST) + 1, retired_limit };
+    uint64_t start = time_now_ns();
     safepoint_park();
     request_cycle();
     waitqueue_wait(&progress, cycle_done, &wait, 0);
     safepoint_unpark();
+    __atomic_add_fetch(&hgc_statistics.backpressure_waits, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&hgc_statistics.backpressure_wait_ns, time_now_ns() - start, __ATOMIC_RELAXED);
 }
 
 void hgc_wait_for_cycle(struct hgc_hardware_thread *self)
