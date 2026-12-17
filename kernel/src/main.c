@@ -10,7 +10,9 @@
 #include <plurality/print.h>
 #include <plurality/selftest.h>
 #include <plurality/serial.h>
+#include <plurality/time.h>
 #include <plurality/vmm.h>
+#include <plurality/x86_64/apic.h>
 #include <plurality/x86_64/cpu.h>
 #include <plurality/x86_64/gdt.h>
 #include <plurality/x86_64/interrupts.h>
@@ -162,6 +164,11 @@ __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
     selftest_pmm();
     selftest_vmm();
     selftest_kheap();
+
+    apic_init();
+    time_init();
+    interrupts_enable();
+    selftest_time();
 
 #ifdef PLURALITY_CRASH_TEST
     /* After every part a crash test may use */

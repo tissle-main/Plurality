@@ -19,6 +19,7 @@
  *   0xffff_8000_0000_0000                direct map of physical memory (HHDM), at the offset Limine chose
  *   KERNEL_STACKS_BASE                   kernel stacks, each with an unmapped guard page below it
  *   KERNEL_HEAP_BASE                     large allocations of the kernel heap, each with a guard page after it
+ *   KERNEL_MMIO_BASE                     registers of devices (local APIC, later HPET, PCI BARs), uncached
  *   0xffff_ffff_8000_0000                kernel image (the top 2 GiB: -mcmodel=kernel)
  *
  * Only the layout is fixed here; reservation is the layout itself, and memory is committed on demand (vmm_commit).
@@ -40,5 +41,8 @@
 
 #define KERNEL_HEAP_BASE ((uint64_t)0xffffff8000000000)
 #define KERNEL_HEAP_SIZE ((uint64_t)256 << 30)
+
+#define KERNEL_MMIO_BASE ((uint64_t)0xffffffc000000000)
+#define KERNEL_MMIO_SIZE ((uint64_t)64 << 30)
 
 #define KERNEL_IMAGE_BASE ((uint64_t)0xffffffff80000000)

@@ -125,6 +125,8 @@ __attribute__((noreturn)) static void exception_panic(const struct interrupt_fra
     panic("stopped after %s", name);
 }
 
+static interrupt_handler handlers[VECTOR_COUNT];
+
 void interrupt_dispatch(struct interrupt_frame *frame)
 {
     if(expected.armed && frame->vector == expected.vector)
@@ -144,5 +146,23 @@ void interrupt_dispatch(struct interrupt_frame *frame)
         frame->rip += expected.skip;
         return;
     }
+    if(frame->vector >= EXCEPTION_COUNT && frame->vector < VECTOR_COUNT)
+    {
+        interrupt_handler handler = __atomic_load_n(&handlers[frame->vector], __ATOMIC_ACQUIRE);
+        if(handler != NULL)
+        {
+            handler(frame);
+            return;
+        }
+    }
     exception_panic(frame);
+}
+
+void interrupt_register(uint64_t vector, interrupt_handler handler)
+{
+    if(vector < EXCEPTION_COUNT || vector >= VECTOR_COUNT)
+    {
+        panic("interrupt_register: vector %lu is not for devices", vector);
+    }
+    __atomic_store_n(&handlers[vector], handler, __ATOMIC_RELEASE);
 }

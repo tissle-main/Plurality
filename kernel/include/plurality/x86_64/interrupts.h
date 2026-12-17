@@ -31,6 +31,13 @@ enum
 
     VECTOR_COUNT = 256,
     EXCEPTION_COUNT = 32,
+
+    /* Device interrupts. The local APIC delivers by priority class (vector / 16): the timer is above the devices */
+    VECTOR_TIMER = 0xD0,
+    /* The legacy PIC is remapped here and masked; only its spurious interrupts (IRQ 7 and 15) can still arrive */
+    VECTOR_PIC_BASE = 0xE0,
+    VECTOR_APIC_ERROR = 0xFE,
+    VECTOR_APIC_SPURIOUS = 0xFF,
 };
 
 /*
@@ -45,6 +52,14 @@ struct interrupt_frame
     uint64_t error_code;
     uint64_t rip, cs, rflags, rsp, ss;
 };
+
+/*
+ * Handler of a vector from EXCEPTION_COUNT up. Runs with interrupts disabled on the interrupted stack; it must not
+ * take a lock that the interrupted code may hold (spinlocks do not disable interrupts yet) and must send the EOI
+ * itself if the source needs one
+ */
+typedef void (*interrupt_handler)(struct interrupt_frame *frame);
+void interrupt_register(uint64_t vector, interrupt_handler handler);
 
 /* Fills the IDT with the stubs of all 256 vectors and loads it on the calling CPU */
 void idt_init(void);

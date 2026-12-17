@@ -10,6 +10,7 @@
 #include <plurality/print.h>
 #include <plurality/selftest.h>
 #include <plurality/string.h>
+#include <plurality/time.h>
 #include <plurality/vmm.h>
 #include <plurality/x86_64/cpu.h>
 #include <plurality/x86_64/interrupts.h>
@@ -374,6 +375,37 @@ void selftest_kheap(void)
     kprintf("Self-test: kernel heap ok (slab classes 16-%d B, large allocations, ksnprintf)\n", KHEAP_LARGEST_SMALL);
 }
 
+void selftest_time(void)
+{
+    check(interrupts_enabled(), "interrupts are enabled");
+
+    uint64_t previous = time_now_ns();
+    for(int index = 0; index < 10000; index++)
+    {
+        uint64_t now = time_now_ns();
+        check(now >= previous, "time never goes back");
+        previous = now;
+    }
+
+    /* The tick and the TSC agree: both were calibrated against the PIT */
+    enum { SLEEP_MS = 50 };
+    uint64_t ticks_before = time_ticks();
+    uint64_t start = time_now_ns();
+    time_sleep_ns(SLEEP_MS * 1000000ull);
+    uint64_t elapsed_ms = (time_now_ns() - start) / 1000000;
+    uint64_t ticks = time_ticks() - ticks_before;
+    check(elapsed_ms >= SLEEP_MS, "sleep waits at least the time asked");
+    check(elapsed_ms < SLEEP_MS * 10, "sleep does not wait much longer");
+    check(ticks >= elapsed_ms / 2 && ticks <= elapsed_ms * 2 + 2, "the timer ticks at its rate");
+
+    /* A short sleep spins and is precise */
+    start = time_now_ns();
+    time_sleep_ns(20000);
+    check(time_now_ns() - start >= 20000, "a short sleep waits too");
+
+    kprintf("Self-test: time ok (sleep of %d ms took %lu ms by the TSC, %lu ticks)\n", SLEEP_MS, elapsed_ms, ticks);
+}
+
 /* Recursion that the compiler cannot turn into a loop: every frame keeps a buffer alive */
 __attribute__((noinline)) static uint64_t overflow_stack(uint64_t depth)
 {
@@ -418,6 +450,10 @@ void selftest_crash(int kind)
             kfree(object);
             break;
         }
+        case 6:
+            kprintf("Crash test: an interrupt without a handler\n");
+            __asm__ volatile("int $0x41");
+            break;
         default:
             panic("unknown crash test %d", kind);
     }

@@ -49,5 +49,11 @@ bool vmm_commit_large(uint64_t virtual_address, uint64_t size, unsigned flags);
 /* Unmaps [virtual_address, virtual_address + size) and frees the frames, of either page size. Unmapped holes are skipped */
 void vmm_decommit(uint64_t virtual_address, uint64_t size);
 
+/*
+ * Maps device registers [physical, physical + size) uncached into the MMIO region and returns the virtual address of
+ * "physical" (the offset inside the page is kept). Never unmapped
+ */
+void *vmm_map_mmio(uint64_t physical, uint64_t size);
+
 /* Physical address of the kernel's top-level page table */
 uint64_t vmm_root(void);

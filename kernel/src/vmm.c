@@ -4,6 +4,7 @@
 
 #include <limine.h>
 
+#include <plurality/layout.h>
 #include <plurality/memory.h>
 #include <plurality/pmm.h>
 #include <plurality/print.h>
@@ -347,6 +348,32 @@ void vmm_decommit(uint64_t virtual_address, uint64_t size)
             address += PAGE_SIZE;
         }
     }
+}
+
+static uint64_t mmio_next = KERNEL_MMIO_BASE;
+
+void *vmm_map_mmio(uint64_t physical, uint64_t size)
+{
+    uint64_t first = align_down(physical, PAGE_SIZE);
+    uint64_t length = align_up(physical + size, PAGE_SIZE) - first;
+    spinlock_lock(&lock);
+    uint64_t base = mmio_next;
+    if(base + length > KERNEL_MMIO_BASE + KERNEL_MMIO_SIZE)
+    {
+        spinlock_unlock(&lock);
+        panic("vmm: the MMIO region is full");
+    }
+    mmio_next += length;
+    for(uint64_t offset = 0; offset < length; offset += PAGE_SIZE)
+    {
+        if(map_one(root_physical, base + offset, first + offset, VMM_WRITE | VMM_UNCACHED, LEVEL_TABLE) != MAP_OK)
+        {
+            spinlock_unlock(&lock);
+            panic("vmm: no memory for page tables");
+        }
+    }
+    spinlock_unlock(&lock);
+    return (void *)(base + physical - first);
 }
 
 uint64_t vmm_root(void)
