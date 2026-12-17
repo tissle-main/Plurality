@@ -9,6 +9,7 @@
 #include <plurality/print.h>
 #include <plurality/spinlock.h>
 #include <plurality/string.h>
+#include <plurality/time.h>
 #include <plurality/vmm.h>
 
 /*
@@ -274,10 +275,17 @@ static bool allocate_handle(struct hgc_hardware_thread *self, void *object, uint
             return true;
         }
         struct hgc_chunk chunk;
-        if(hgc_reserve_free_chunk(self, &chunk))
+        uint64_t start = time_now_ns();
+        bool reserved = hgc_reserve_free_chunk(self, &chunk);
+        if(reserved)
         {
             /* A free chunk has at least one free handle */
             hgc_chunk_scan(&chunk);
+        }
+        __atomic_add_fetch(&hgc_statistics.chunk_reservations, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&hgc_statistics.chunk_reservation_ns, time_now_ns() - start, __ATOMIC_RELAXED);
+        if(reserved)
+        {
             self->chunk = chunk;
             continue;
         }
@@ -511,7 +519,10 @@ uint64_t *hgc_new(struct hgc_hardware_thread *self, uint32_t size, enum hgc_stat
         struct hgc_region_header *region = self->region;
         if(region == NULL)
         {
+            uint64_t start = time_now_ns();
             region = hgc_take_free_region(self);
+            __atomic_add_fetch(&hgc_statistics.region_takes, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&hgc_statistics.region_take_ns, time_now_ns() - start, __ATOMIC_RELAXED);
             if(region == NULL)
             {
                 *status = HGC_OUT_OF_MEMORY;

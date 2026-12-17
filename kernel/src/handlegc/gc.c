@@ -240,6 +240,7 @@ void hgc_collect_global_heap(void)
 static uint64_t count_live_bytes(uint8_t *start, uint8_t *end)
 {
     uint64_t live = 0;
+    uint64_t objects = 0;
     while(start < end)
     {
         struct hgc_object_header *header = (struct hgc_object_header *)start;
@@ -248,8 +249,18 @@ static uint64_t count_live_bytes(uint8_t *start, uint8_t *end)
             live += header->length;
         }
         start += header->length;
+        objects++;
     }
+    add_statistic(&hgc_statistics.region_objects, objects);
     return live;
+}
+
+/* Adds the time since *mark to the counter and moves the mark */
+static void add_time(uint64_t *counter, uint64_t *mark)
+{
+    uint64_t now = time_now_ns();
+    add_statistic(counter, now - *mark);
+    *mark = now;
 }
 
 bool hgc_collect_allocation_region(struct hgc_region_header *region)
@@ -258,8 +269,10 @@ bool hgc_collect_allocation_region(struct hgc_region_header *region)
     struct hgc_globals *globals = hgc.globals;
     uint8_t *start = (uint8_t *)region + HGC_REGION_HEADER_SIZE;
     uint8_t *end = (uint8_t *)region + region->allocated_size;
+    uint64_t mark = time_now_ns();
     /* Retired: no new objects, Alive only goes to false, so the bytes to move can only be fewer */
     uint64_t live_bytes = count_live_bytes(start, end);
+    add_time(&hgc_statistics.region_count_ns, &mark);
 
     /* Reserve the space at the top of the global heap under the lock of the region growth: they never overlap */
     hgc_lock_heaps();
@@ -284,13 +297,16 @@ bool hgc_collect_allocation_region(struct hgc_region_header *region)
         hgc_unlock_heaps();
         return false;
     }
+    add_time(&hgc_statistics.region_reserve_ns, &mark);
 
     uint8_t *destination = reservation;
     bool pending_deletion = false;
     while(start < end)
     {
         uint8_t *batch_end = mark_batch(start, end);
+        add_time(&hgc_statistics.region_mark_ns, &mark);
         hgc_wait_for_safepoints();
+        mark = time_now_ns();
         while(start < batch_end)
         {
             struct hgc_object_header *header = (struct hgc_object_header *)start;
@@ -301,6 +317,7 @@ bool hgc_collect_allocation_region(struct hgc_region_header *region)
                 destination += length;
             }
         }
+        add_time(&hgc_statistics.region_move_ns, &mark);
     }
     /* Give back the tail of the reservation: objects deleted meanwhile. Only the GC grows the global heap */
     uint64_t moved = (uint64_t)(destination - reservation);
@@ -327,6 +344,7 @@ bool hgc_collect_allocation_region(struct hgc_region_header *region)
         hgc_wait_for_safepoints();
     }
     waitqueue_wake_all(&progress);
+    add_time(&hgc_statistics.region_finish_ns, &mark);
     return true;
 }
 

@@ -31,7 +31,7 @@ OBJECTS := $(patsubst kernel/src/%,$(BUILD)/obj/%.o,$(SOURCES))
 QEMU := qemu-system-x86_64
 QEMU_FLAGS := -M q35 -m 512M -smp 4 -no-reboot -no-shutdown
 
-.PHONY: all iso limine run run-uefi test test-crash test-large-memory test-cpus measure measure-iso clean distclean
+.PHONY: all iso limine run run-uefi test test-crash test-large-memory test-cpus measure measure-iso clean distclean FORCE
 
 all: $(ISO)
 
@@ -51,11 +51,20 @@ $(LIMINE_PROTOCOL_DIR)/include/limine.h:
 	git -C $(LIMINE_PROTOCOL_DIR) fetch -q --depth 1 $(LIMINE_PROTOCOL_URL) $(LIMINE_PROTOCOL_COMMIT)
 	git -C $(LIMINE_PROTOCOL_DIR) checkout -q FETCH_HEAD
 
-$(BUILD)/obj/%.c.o: kernel/src/%.c | $(LIMINE_PROTOCOL_DIR)/include/limine.h
+# EXTRA_CFLAGS of the last build of this directory: the file changes only when they do, and every object depends on
+# it, so "make measure-iso MEASURE_STEP_MS=..." with other flags rebuilds instead of keeping the old kernel
+FLAGS_STAMP := $(BUILD)/extra-cflags
+$(FLAGS_STAMP): FORCE
+	@mkdir -p $(BUILD)
+	@echo '$(EXTRA_CFLAGS)' | cmp -s - $@ || echo '$(EXTRA_CFLAGS)' > $@
+
+FORCE:
+
+$(BUILD)/obj/%.c.o: kernel/src/%.c $(FLAGS_STAMP) | $(LIMINE_PROTOCOL_DIR)/include/limine.h
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(BUILD)/obj/%.S.o: kernel/src/%.S
+$(BUILD)/obj/%.S.o: kernel/src/%.S $(FLAGS_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -101,10 +110,12 @@ test-cpus: $(ISO)
 MEASURE_CPUS ?= 4
 MEASURE_MEMORY ?= 4G
 MEASURE_STEP_MS ?= 2000
+# Bits of the parts (measure.c): 1 access, 2 allocation rate, 4 latency, 8 safepoints and memory, 16 breakdown
+MEASURE_PARTS ?= 31
 MEASURE_TIMEOUT ?= 1800
 MEASURE_QEMU_ARGS ?=
 measure-iso:
-	$(MAKE) BUILD=$(BUILD)/measure EXTRA_CFLAGS="-DPLURALITY_MEASURE -DPLURALITY_MEASURE_STEP_MS=$(MEASURE_STEP_MS)" iso
+	$(MAKE) BUILD=$(BUILD)/measure EXTRA_CFLAGS="-DPLURALITY_MEASURE -DPLURALITY_MEASURE_STEP_MS=$(MEASURE_STEP_MS) -DPLURALITY_MEASURE_PARTS=$(MEASURE_PARTS)" iso
 
 measure: measure-iso
 	BOOT_TEST_EXPECT="Plurality: measure complete" BOOT_TEST_TIMEOUT=$(MEASURE_TIMEOUT) BOOT_TEST_CPUS=$(MEASURE_CPUS) \

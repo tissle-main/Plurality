@@ -1,9 +1,10 @@
 # Runs the measurement kernel ("make measure-iso" in WSL) in QEMU for Windows with the WHPX accelerator: WSL2 on
 # Windows 10 has no nested virtualization, so QEMU inside it can only emulate (TCG).
-# Needs QEMU for Windows and the Windows feature "Windows Hypervisor Platform" (HypervisorPlatform).
+# Needs QEMU for Windows and the Windows feature "Windows Hypervisor Platform" (HypervisorPlatform). BIOS boot only:
+# the UEFI firmware of QEMU for Windows needs pflash drives, and the measurements do not need UEFI.
 # Usage, from Windows PowerShell: tools\measure-whpx.ps1 [-Cpus 7] [-Memory 4G] [-Timeout 3600] [-Expect "..."]
 # The ISO is copied to a local folder (QEMU reads \\wsl.localhost slowly); the tables go to build\measure\results.md,
-# the whole serial log to build\measure\serial-whpx.log
+# the whole serial log to build\measure\serial-whpx.log. Exit code 0 only when the expected line was printed.
 param(
     [int]$Cpus = 7,
     [string]$Memory = "4G",
@@ -16,34 +17,54 @@ $ErrorActionPreference = "Stop"
 $repository = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $repository "build\measure"
 if($Iso -eq "") { $Iso = Join-Path $build "plurality.iso" }
+if(-not (Test-Path $Iso)) { throw "No image $Iso`: run ""make measure-iso"" in WSL first" }
+if(-not (Test-Path $Qemu)) { throw "No QEMU at $Qemu`: install QEMU for Windows or pass -Qemu" }
+New-Item -ItemType Directory -Force $build | Out-Null
 $work = Join-Path $env:TEMP "plurality-whpx"
 New-Item -ItemType Directory -Force $work | Out-Null
 Copy-Item $Iso (Join-Path $work "plurality.iso") -Force
 $log = Join-Path $work "serial.log"
-Remove-Item $log -ErrorAction SilentlyContinue
+$stderr = Join-Path $work "stderr.txt"
+Remove-Item $log, $stderr -ErrorAction SilentlyContinue
 
 $arguments = @("-accel", "whpx", "-M", "q35", "-m", $Memory, "-smp", "$Cpus", "-no-reboot", "-display", "none",
     "-cdrom", "`"$(Join-Path $work 'plurality.iso')`"", "-serial", "file:`"$log`"")
-$process = Start-Process -FilePath $Qemu -ArgumentList $arguments -PassThru -WindowStyle Hidden `
-    -RedirectStandardError (Join-Path $work "stderr.txt")
-$deadline = (Get-Date).AddSeconds($Timeout)
+$started = Get-Date
+$process = Start-Process -FilePath $Qemu -ArgumentList $arguments -PassThru -WindowStyle Hidden -RedirectStandardError $stderr
+$deadline = $started.AddSeconds($Timeout)
 $result = "timeout"
 while((Get-Date) -lt $deadline)
 {
+    $exited = $process.HasExited
     if(Test-Path $log)
     {
         if(Select-String -Path $log -SimpleMatch $Expect -Quiet) { $result = "pass"; break }
+        # Let the rest of the dump reach the log
         if(Select-String -Path $log -SimpleMatch "PANIC" -Quiet) { Start-Sleep 1; $result = "panic"; break }
     }
-    if($process.HasExited) { $result = "exited"; break }
+    # Checked before the log: the last lines are in it when QEMU has exited
+    if($exited) { $result = "exited"; break }
     Start-Sleep -Milliseconds 500
 }
-if(-not $process.HasExited) { Stop-Process -Id $process.Id -Force }
+if(-not $process.HasExited) { Stop-Process -Id $process.Id -Force; $process.WaitForExit() }
 
-$lines = Get-Content $log -Encoding UTF8
+# The kernel prints CR LF and may color the console: plain lines in the files
+$lines = @()
+if(Test-Path $log)
+{
+    $lines = Get-Content $log -Encoding UTF8 | ForEach-Object { ($_ -replace "$([char]27)\[[0-9;=]*[A-Za-z]", "") -replace "`r", "" }
+}
 $utf8 = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllLines((Join-Path $build "serial-whpx.log"), $lines, $utf8)
+[System.IO.File]::WriteAllLines((Join-Path $build "serial-whpx.log"), [string[]]$lines, $utf8)
+
+# The host: the kernel sees only the virtual processor
+$processor = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name.Trim()
+$system = Get-CimInstance Win32_OperatingSystem
+$qemuVersion = (& $Qemu --version | Select-Object -First 1)
 $tables = New-Object System.Collections.Generic.List[string]
+$tables.Add("Хост: $processor; $($system.Caption) ($($system.BuildNumber)); $qemuVersion, ``-accel whpx -smp $Cpus -m $Memory``; " +
+    "запуск $($started.ToString('yyyy-MM-dd HH:mm')), $([int]((Get-Date) - $started).TotalSeconds) с.")
+$tables.Add("")
 $inside = $false
 foreach($line in $lines)
 {
@@ -55,7 +76,7 @@ foreach($line in $lines)
 "measure-whpx: $result ($Cpus CPUs); tables: $(Join-Path $build 'results.md')"
 if($result -ne "pass")
 {
-    Get-Content (Join-Path $work "stderr.txt") -ErrorAction SilentlyContinue
+    Get-Content $stderr -ErrorAction SilentlyContinue
     $lines | Select-Object -Last 30
     exit 1
 }

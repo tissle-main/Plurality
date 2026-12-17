@@ -51,6 +51,17 @@ struct hgc_statistics
     uint64_t backpressure_waits;            /* mutators that waited for the GC */
     uint64_t handle_table_waits;            /* of them: for a free chunk of handles */
     uint64_t backpressure_wait_ns;
+    uint64_t chunk_reservations;            /* a mutator took a new chunk of handles */
+    uint64_t chunk_reservation_ns;          /* and searched the bitmap for it */
+    uint64_t region_takes;                  /* a mutator took a new allocation region */
+    uint64_t region_take_ns;                /* including the commit and the waits for the GC */
+    /* Evacuation of allocation regions by the GC: objects walked and the time of each part */
+    uint64_t region_objects;
+    uint64_t region_count_ns;               /* counting the live bytes */
+    uint64_t region_reserve_ns;             /* reserving and committing the space in the global heap */
+    uint64_t region_mark_ns;                /* setting RSFlag, without the safepoint waits */
+    uint64_t region_move_ns;
+    uint64_t region_finish_ns;              /* freeing the region, returning edge regions, waking the mutators */
 };
 
 extern struct hgc_statistics hgc_statistics;
