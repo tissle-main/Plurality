@@ -161,6 +161,7 @@ __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
 
     selftest_pmm();
     selftest_vmm();
+    selftest_kheap();
 
 #ifdef PLURALITY_CRASH_TEST
     /* After every part a crash test may use */

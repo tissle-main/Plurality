@@ -1,12 +1,15 @@
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <plurality/kheap.h>
 #include <plurality/kstack.h>
 #include <plurality/layout.h>
 #include <plurality/memory.h>
 #include <plurality/pmm.h>
 #include <plurality/print.h>
 #include <plurality/selftest.h>
+#include <plurality/string.h>
 #include <plurality/vmm.h>
 #include <plurality/x86_64/cpu.h>
 #include <plurality/x86_64/interrupts.h>
@@ -281,6 +284,96 @@ void selftest_vmm(void)
     kprintf("Self-test: virtual memory ok (permissions, null page, direct map, 4 KiB and 2 MiB commit)\n");
 }
 
+static void check_format(const char *expected, const char *text, ...)
+{
+    char buffer[96];
+    va_list arguments;
+    va_start(arguments, text);
+    size_t length = kvsnprintf(buffer, sizeof(buffer), text, arguments);
+    va_end(arguments);
+    if(strcmp(buffer, expected) != 0 || length != strlen(expected))
+    {
+        panic("self-test failed: \"%s\" formatted \"%s\", expected \"%s\"", text, buffer, expected);
+    }
+}
+
+void selftest_kheap(void)
+{
+    /* Formatting into a buffer */
+    check_format("[  42][42  ][-0042]", "[%4d][%-4d][%05d]", 42, 42, -42);
+    check_format("0xff 0X00FF ff", "%#x %#06X %x", 255u, 255u, 255u);
+    check_format("-9223372036854775808 18446744073709551615", "%ld %lu", INT64_MIN, UINT64_MAX);
+    check_format("[abc][ ab][xy  ]", "[%s][%3.2s][%-4s]", "abc", "abc", "xy");
+    check_format("[   7]", "[%*d]", 4, 7);
+    check_format("0xffffffff80000000", "%p", (void *)0xffffffff80000000);
+    char small[4];
+    check(ksnprintf(small, sizeof(small), "%s", "overflow") == 8 && strcmp(small, "ove") == 0,
+        "ksnprintf cuts and reports the full length");
+
+    uint64_t free_before = pmm_free_page_count();
+
+    /* Small objects: every class, aligned, distinct and usable */
+    enum { COUNT = 600 };
+    static uint8_t *objects[COUNT];
+    for(int index = 0; index < COUNT; index++)
+    {
+        size_t size = 1 + (size_t)(index * 37) % KHEAP_LARGEST_SMALL;
+        objects[index] = kmalloc(size);
+        check(objects[index] != NULL, "kmalloc gives memory");
+        check((uint64_t)objects[index] % 16 == 0, "kmalloc aligns to 16 bytes");
+        check(kmalloc_usable_size(objects[index]) >= size, "the size class holds the request");
+        memset(objects[index], (uint8_t)index, size);
+    }
+    for(int index = 0; index < COUNT; index++)
+    {
+        size_t size = 1 + (size_t)(index * 37) % KHEAP_LARGEST_SMALL;
+        for(size_t offset = 0; offset < size; offset++)
+        {
+            check(objects[index][offset] == (uint8_t)index, "objects do not overlap");
+        }
+    }
+    /* Free every other one, then refill: the freed slots come back */
+    for(int index = 0; index < COUNT; index += 2)
+    {
+        kfree(objects[index]);
+    }
+    uint8_t *object = kmalloc(16);
+    check(object[8] == KHEAP_POISON, "a freed object is poisoned");
+    kfree(object);
+    for(int index = 0; index < COUNT; index += 2)
+    {
+        objects[index] = kzalloc(48);
+        check(objects[index][47] == 0, "kzalloc zeroes");
+    }
+    for(int index = 0; index < COUNT; index++)
+    {
+        kfree(objects[index]);
+    }
+
+    /* Large objects: whole pages with a guard page after them */
+    uint8_t *large = kmalloc(3 * PAGE_SIZE);
+    check(large != NULL && (uint64_t)large % 16 == 0, "large kmalloc gives aligned memory");
+    check(kmalloc_usable_size(large) >= 3 * PAGE_SIZE, "a large allocation holds the request");
+    large[3 * PAGE_SIZE - 1] = 1;
+    uint64_t guard = align_up((uint64_t)large + kmalloc_usable_size(large), PAGE_SIZE);
+    uint64_t physical;
+    unsigned flags;
+    bool is_large;
+    check(!vmm_translate(guard, &physical, &flags, &is_large), "a guard page follows a large allocation");
+    kfree(large);
+    check(!vmm_translate((uint64_t)large, &physical, &flags, &is_large), "a freed large allocation is unmapped");
+    check(kmalloc(0) == NULL, "kmalloc(0) gives nothing");
+    kfree(NULL);
+
+    /*
+     * Each cache keeps at most one empty slab: the rest goes back. The page tables created for the large allocation
+     * (page directory pointer table, page directory, page table) stay too
+     */
+    check(free_before - pmm_free_page_count() <= 7 + 3, "freed slabs return to the frame allocator");
+
+    kprintf("Self-test: kernel heap ok (slab classes 16-%d B, large allocations, ksnprintf)\n", KHEAP_LARGEST_SMALL);
+}
+
 /* Recursion that the compiler cannot turn into a loop: every frame keeps a buffer alive */
 __attribute__((noinline)) static uint64_t overflow_stack(uint64_t depth)
 {
@@ -317,6 +410,14 @@ void selftest_crash(int kind)
             kprintf("Crash test: overflow of the kernel stack\n");
             overflow_stack(0);
             break;
+        case 5:
+        {
+            kprintf("Crash test: double free in the kernel heap\n");
+            void *object = kmalloc(64);
+            kfree(object);
+            kfree(object);
+            break;
+        }
         default:
             panic("unknown crash test %d", kind);
     }

@@ -6,61 +6,163 @@
 #include <plurality/print.h>
 #include <plurality/serial.h>
 
-static void write_unsigned(uint64_t value, unsigned base, bool upper, int width, char pad)
+/*
+ * One formatter for every destination: the serial log (kprintf) and buffers (ksnprintf). A sink receives the characters;
+ * it counts them all, even those that do not fit
+ */
+struct sink
+{
+    void (*put)(struct sink *sink, char c);
+    char *buffer;
+    size_t capacity;
+    size_t length;
+};
+
+static void put_serial(struct sink *sink, char c)
+{
+    serial_write_char(c);
+    sink->length++;
+}
+
+static void put_buffer(struct sink *sink, char c)
+{
+    /* The last byte is kept for the terminating zero */
+    if(sink->length + 1 < sink->capacity)
+    {
+        sink->buffer[sink->length] = c;
+    }
+    sink->length++;
+}
+
+struct spec
+{
+    bool left;          /* '-': pad on the right */
+    bool alternate;     /* '#': 0x before hexadecimal numbers */
+    char pad;           /* ' ', or '0' with the '0' flag */
+    int width;
+    int precision;      /* for %s: at most this many characters; -1 = all */
+};
+
+static void put_repeated(struct sink *sink, char c, int count)
+{
+    for(int index = 0; index < count; index++)
+    {
+        sink->put(sink, c);
+    }
+}
+
+/* A field: prefix (sign, 0x) and body, padded to the width */
+static void put_field(struct sink *sink, const struct spec *spec, const char *prefix, const char *body, int body_length)
+{
+    int prefix_length = 0;
+    while(prefix[prefix_length] != '\0')
+    {
+        prefix_length++;
+    }
+    int padding = spec->width - prefix_length - body_length;
+    if(!spec->left && spec->pad == ' ')
+    {
+        put_repeated(sink, ' ', padding);
+    }
+    for(int index = 0; index < prefix_length; index++)
+    {
+        sink->put(sink, prefix[index]);
+    }
+    /* Zeros go between the prefix and the digits: -0042, 0x00ff */
+    if(!spec->left && spec->pad == '0')
+    {
+        put_repeated(sink, '0', padding);
+    }
+    for(int index = 0; index < body_length; index++)
+    {
+        sink->put(sink, body[index]);
+    }
+    if(spec->left)
+    {
+        put_repeated(sink, ' ', padding);
+    }
+}
+
+static void put_number(struct sink *sink, const struct spec *spec, uint64_t magnitude, bool negative, unsigned base,
+    bool upper)
 {
     const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-    char buffer[64];
+    char reversed[64];
     int length = 0;
     do
     {
-        buffer[length++] = digits[value % base];
-        value /= base;
+        reversed[length++] = digits[magnitude % base];
+        magnitude /= base;
     }
-    while(value != 0);
-    for(int filler = length; filler < width; filler++)
+    while(magnitude != 0);
+    char body[64];
+    for(int index = 0; index < length; index++)
     {
-        serial_write_char(pad);
+        body[index] = reversed[length - 1 - index];
     }
-    while(length > 0)
-    {
-        serial_write_char(buffer[--length]);
-    }
+    const char *prefix = negative ? "-" : spec->alternate && base == 16 ? (upper ? "0X" : "0x") : "";
+    put_field(sink, spec, prefix, body, length);
 }
 
-static void write_signed(int64_t value, int width, char pad)
+static void format(struct sink *sink, const char *text, va_list arguments)
 {
-    if(value < 0)
-    {
-        serial_write_char('-');
-        /* Through unsigned: negating INT64_MIN overflows */
-        write_unsigned(-(uint64_t)value, 10, false, width > 0 ? width - 1 : 0, pad);
-        return;
-    }
-    write_unsigned((uint64_t)value, 10, false, width, pad);
-}
-
-void kvprintf(const char *format, va_list arguments)
-{
-    for(const char *cursor = format; *cursor != '\0'; cursor++)
+    for(const char *cursor = text; *cursor != '\0'; cursor++)
     {
         if(*cursor != '%')
         {
-            serial_write_char(*cursor);
+            sink->put(sink, *cursor);
             continue;
         }
         cursor++;
 
-        char pad = ' ';
-        if(*cursor == '0')
+        struct spec spec = { .left = false, .alternate = false, .pad = ' ', .width = 0, .precision = -1 };
+        for(;; cursor++)
         {
-            pad = '0';
+            if(*cursor == '-')
+            {
+                spec.left = true;
+            }
+            else if(*cursor == '#')
+            {
+                spec.alternate = true;
+            }
+            else if(*cursor == '0')
+            {
+                spec.pad = '0';
+            }
+            else
+            {
+                break;
+            }
+        }
+        if(*cursor == '*')
+        {
+            spec.width = va_arg(arguments, int);
             cursor++;
         }
-        int width = 0;
         while(*cursor >= '0' && *cursor <= '9')
         {
-            width = width * 10 + (*cursor - '0');
+            spec.width = spec.width * 10 + (*cursor - '0');
             cursor++;
+        }
+        if(*cursor == '.')
+        {
+            cursor++;
+            spec.precision = 0;
+            if(*cursor == '*')
+            {
+                spec.precision = va_arg(arguments, int);
+                cursor++;
+            }
+            while(*cursor >= '0' && *cursor <= '9')
+            {
+                spec.precision = spec.precision * 10 + (*cursor - '0');
+                cursor++;
+            }
+        }
+        if(spec.left)
+        {
+            spec.pad = ' ';
         }
 
         /* 0: int, 1: long, 2: long long, 3: size_t */
@@ -84,15 +186,24 @@ void kvprintf(const char *format, va_list arguments)
         switch(*cursor)
         {
             case 'c':
-                serial_write_char((char)va_arg(arguments, int));
+            {
+                char c = (char)va_arg(arguments, int);
+                put_field(sink, &spec, "", &c, 1);
                 break;
+            }
             case 's':
             {
-                const char *text = va_arg(arguments, const char *);
-                for(text = text != NULL ? text : "(null)"; *text != '\0'; text++)
+                const char *string = va_arg(arguments, const char *);
+                if(string == NULL)
                 {
-                    serial_write_char(*text);
+                    string = "(null)";
                 }
+                int length = 0;
+                while(string[length] != '\0' && (spec.precision < 0 || length < spec.precision))
+                {
+                    length++;
+                }
+                put_field(sink, &spec, "", string, length);
                 break;
             }
             case 'd':
@@ -102,7 +213,8 @@ void kvprintf(const char *format, va_list arguments)
                     : size == 1 ? va_arg(arguments, long)
                     : size == 2 ? va_arg(arguments, long long)
                     : (int64_t)va_arg(arguments, size_t);
-                write_signed(value, width, pad);
+                /* Through unsigned: negating INT64_MIN overflows */
+                put_number(sink, &spec, value < 0 ? -(uint64_t)value : (uint64_t)value, value < 0, 10, false);
                 break;
             }
             case 'u':
@@ -113,41 +225,69 @@ void kvprintf(const char *format, va_list arguments)
                     : size == 1 ? va_arg(arguments, unsigned long)
                     : size == 2 ? va_arg(arguments, unsigned long long)
                     : va_arg(arguments, size_t);
-                write_unsigned(value, *cursor == 'u' ? 10 : 16, *cursor == 'X', width, pad);
+                put_number(sink, &spec, value, false, *cursor == 'u' ? 10 : 16, *cursor == 'X');
                 break;
             }
             case 'p':
-                serial_write("0x", 2);
-                write_unsigned((uintptr_t)va_arg(arguments, void *), 16, false, 16, '0');
+            {
+                struct spec pointer = { .left = false, .alternate = true, .pad = '0', .width = 18, .precision = -1 };
+                put_number(sink, &pointer, (uintptr_t)va_arg(arguments, void *), false, 16, false);
                 break;
+            }
             case '%':
-                serial_write_char('%');
+                sink->put(sink, '%');
                 break;
             case '\0':
                 return;
             default:
                 /* Unknown conversion: print it as is, so the mistake is visible in the log */
-                serial_write_char('%');
-                serial_write_char(*cursor);
+                sink->put(sink, '%');
+                sink->put(sink, *cursor);
                 break;
         }
     }
 }
 
-void kprintf(const char *format, ...)
+void kvprintf(const char *text, va_list arguments)
+{
+    struct sink sink = { .put = put_serial };
+    format(&sink, text, arguments);
+}
+
+void kprintf(const char *text, ...)
 {
     va_list arguments;
-    va_start(arguments, format);
-    kvprintf(format, arguments);
+    va_start(arguments, text);
+    kvprintf(text, arguments);
     va_end(arguments);
 }
 
-void panic(const char *format, ...)
+size_t kvsnprintf(char *buffer, size_t capacity, const char *text, va_list arguments)
+{
+    struct sink sink = { .put = put_buffer, .buffer = buffer, .capacity = capacity };
+    format(&sink, text, arguments);
+    if(capacity > 0)
+    {
+        buffer[sink.length < capacity ? sink.length : capacity - 1] = '\0';
+    }
+    return sink.length;
+}
+
+size_t ksnprintf(char *buffer, size_t capacity, const char *text, ...)
+{
+    va_list arguments;
+    va_start(arguments, text);
+    size_t length = kvsnprintf(buffer, capacity, text, arguments);
+    va_end(arguments);
+    return length;
+}
+
+void panic(const char *text, ...)
 {
     kprintf("\nPANIC: ");
     va_list arguments;
-    va_start(arguments, format);
-    kvprintf(format, arguments);
+    va_start(arguments, text);
+    kvprintf(text, arguments);
     va_end(arguments);
     kprintf("\n");
     cpu_halt_forever();

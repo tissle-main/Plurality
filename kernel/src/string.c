@@ -55,3 +55,35 @@ int memcmp(const void *left, const void *right, size_t count)
     }
     return 0;
 }
+
+size_t strlen(const char *text)
+{
+    size_t length = 0;
+    while(text[length] != '\0')
+    {
+        length++;
+    }
+    return length;
+}
+
+int strcmp(const char *left, const char *right)
+{
+    while(*left != '\0' && *left == *right)
+    {
+        left++;
+        right++;
+    }
+    return (unsigned char)*left - (unsigned char)*right;
+}
+
+int strncmp(const char *left, const char *right, size_t count)
+{
+    for(size_t index = 0; index < count; index++)
+    {
+        if(left[index] != right[index] || left[index] == '\0')
+        {
+            return (unsigned char)left[index] - (unsigned char)right[index];
+        }
+    }
+    return 0;
+}
