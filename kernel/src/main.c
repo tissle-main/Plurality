@@ -183,6 +183,7 @@ __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
     selftest_time();
     selftest_smp();
     selftest_sched();
+    selftest_handlegc();
 
 #ifdef PLURALITY_CRASH_TEST
     /* After every part a crash test may use */
