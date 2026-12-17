@@ -4,6 +4,8 @@
 #include <limine.h>
 
 #include <plurality/io.h>
+#include <plurality/memory.h>
+#include <plurality/pmm.h>
 #include <plurality/print.h>
 #include <plurality/selftest.h>
 #include <plurality/serial.h>
@@ -48,6 +50,8 @@ __attribute__((used, section(".limine_requests_end")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
 /* Base revision the kernel was loaded with, or 0 if Limine supports none that the kernel accepts */
+uint64_t hhdm_offset;
+
 static uint64_t loaded_base_revision(void)
 {
     if(LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision))
@@ -112,9 +116,6 @@ void kmain(void)
     gdt_init();
     idt_init();
     selftest_exceptions();
-#ifdef PLURALITY_CRASH_TEST
-    selftest_crash(PLURALITY_CRASH_TEST);
-#endif
 
     uint64_t revision = loaded_base_revision();
     if(revision < MINIMAL_BASE_REVISION)
@@ -130,9 +131,20 @@ void kmain(void)
     {
         panic("Limine gave no higher half direct map");
     }
-    kprintf("Higher half direct map at %p\n", (void *)hhdm_request.response->offset);
+    hhdm_offset = hhdm_request.response->offset;
+    kprintf("Higher half direct map at %p\n", (void *)hhdm_offset);
 
     print_memory_map();
+
+    pmm_init(memmap_request.response);
+    kprintf("Physical memory: %lu MiB free of %lu MiB managed\n",
+        pmm_free_page_count() * PAGE_SIZE / (1024 * 1024), pmm_managed_page_count() * PAGE_SIZE / (1024 * 1024));
+    selftest_pmm();
+
+#ifdef PLURALITY_CRASH_TEST
+    /* After every part a crash test may use */
+    selftest_crash(PLURALITY_CRASH_TEST);
+#endif
 
     kprintf("Plurality: boot complete\n");
     cpu_halt_forever();

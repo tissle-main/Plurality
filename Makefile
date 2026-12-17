@@ -31,7 +31,7 @@ OBJECTS := $(patsubst kernel/src/%,$(BUILD)/obj/%.o,$(SOURCES))
 QEMU := qemu-system-x86_64
 QEMU_FLAGS := -M q35 -m 512M -smp 4 -no-reboot -no-shutdown
 
-.PHONY: all iso limine run run-uefi test test-crash clean distclean
+.PHONY: all iso limine run run-uefi test test-crash test-large-memory clean distclean
 
 all: $(ISO)
 
@@ -85,6 +85,11 @@ test: $(ISO)
 	tools/boot-test.sh $(ISO) bios
 	tools/boot-test.sh $(ISO) uefi $(OVMF)
 
+# 6 GiB: memory above 4 GiB and a hole below it, as on real machines
+test-large-memory: $(ISO)
+	BOOT_TEST_MEMORY=6G BOOT_TEST_TIMEOUT=60 tools/boot-test.sh $(ISO) bios
+	BOOT_TEST_MEMORY=6G BOOT_TEST_TIMEOUT=60 tools/boot-test.sh $(ISO) uefi $(OVMF)
+
 # Kernels that crash on purpose (see selftest_crash): each must print the dump and stop instead of rebooting
 test-crash:
 	$(MAKE) BUILD=$(BUILD)/crash1 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=1 iso
@@ -93,6 +98,9 @@ test-crash:
 	$(MAKE) BUILD=$(BUILD)/crash2 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=2 iso
 	BOOT_TEST_EXPECT="PANIC: stopped after Double fault" BOOT_TEST_FAIL="Plurality: boot complete" \
 		tools/boot-test.sh $(BUILD)/crash2/plurality.iso bios
+	$(MAKE) BUILD=$(BUILD)/crash3 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=3 iso
+	BOOT_TEST_EXPECT="PANIC: pmm: double free" BOOT_TEST_FAIL="Plurality: boot complete" \
+		tools/boot-test.sh $(BUILD)/crash3/plurality.iso bios
 
 clean:
 	rm -rf $(BUILD)
