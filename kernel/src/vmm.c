@@ -300,7 +300,7 @@ static uint64_t unmap_one(uint64_t virtual_address, int expected_level)
     {
         /*
          * TLB shootdown: the frame is reused only after no CPU can still reach it through a stale entry. One
-         * invlpg also drops a 2 MiB entry. One call per page for now; batching comes when decommit gets hot
+         * invlpg also drops a 2 MiB entry. One call per page here; vmm_decommit batches its pages
          */
         smp_call_others(invalidate_page, (void *)virtual_address);
     }

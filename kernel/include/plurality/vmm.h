@@ -8,7 +8,7 @@ struct limine_executable_address_response;
 
 /*
  * Virtual memory: the page tables of the single address space. Pages of 4 KiB and 2 MiB.
- * All functions are thread-safe; TLB entries are dropped on the calling CPU only (shootdown comes with SMP, stage 6)
+ * All functions are thread-safe. An unmap drops the TLB entries on every CPU (shootdown) before the frames are freed
  */
 
 /* Mapping flags. Without VMM_EXECUTE a page is not executable (NX); everything is kernel mode */
