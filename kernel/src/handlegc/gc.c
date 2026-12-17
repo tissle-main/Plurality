@@ -485,22 +485,27 @@ static void end_phase(enum hgc_phase phase, uint64_t *mark)
 void hgc_run_cycle(void)
 {
     uint64_t mark = time_now_ns();
-    hgc_collect_allocation_heap();
+    bool reserved = hgc_collect_allocation_heap();
     end_phase(HGC_PHASE_REGIONS, &mark);
     hgc_decommit_free_regions();
     hgc_decommit_free_space_now();
     end_phase(HGC_PHASE_DECOMMIT, &mark);
     hgc_collect_handle_table();
     end_phase(HGC_PHASE_HANDLES, &mark);
+    /* Compact when a region did not fit in the free space, or when the dead share passes the threshold */
     uint64_t size = __atomic_load_n(&hgc.globals->global_heap_size, __ATOMIC_ACQUIRE);
-    uint64_t dead = hgc_global_heap_dead_bytes();
-    bool behind = __atomic_load_n(&hgc.globals->retired_region_count, __ATOMIC_ACQUIRE) > 0;
-    if(dead > 0 && (behind || dead > size / 100 * hgc.config.global_heap_dead_percent))
+    bool compact = !reserved
+        || (size != 0 && hgc_global_heap_dead_bytes() > size / 100 * hgc.config.global_heap_dead_percent);
+    if(compact)
     {
         hgc_collect_global_heap();
         end_phase(HGC_PHASE_COMPACTION, &mark);
-        hgc_collect_allocation_heap();
-        end_phase(HGC_PHASE_REGIONS, &mark);
+        if(!reserved)
+        {
+            /* Compaction freed space: retry the regions that did not fit */
+            hgc_collect_allocation_heap();
+            end_phase(HGC_PHASE_REGIONS, &mark);
+        }
     }
 }
 

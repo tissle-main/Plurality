@@ -31,7 +31,7 @@ OBJECTS := $(patsubst kernel/src/%,$(BUILD)/obj/%.o,$(SOURCES))
 QEMU := qemu-system-x86_64
 QEMU_FLAGS := -M q35 -m 512M -smp 4 -no-reboot -no-shutdown
 
-.PHONY: all iso limine run run-uefi test test-crash test-large-memory test-cpus measure clean distclean
+.PHONY: all iso limine run run-uefi test test-crash test-large-memory test-cpus measure measure-iso clean distclean
 
 all: $(ISO)
 
@@ -103,8 +103,10 @@ MEASURE_MEMORY ?= 4G
 MEASURE_STEP_MS ?= 2000
 MEASURE_TIMEOUT ?= 1800
 MEASURE_QEMU_ARGS ?=
-measure:
+measure-iso:
 	$(MAKE) BUILD=$(BUILD)/measure EXTRA_CFLAGS="-DPLURALITY_MEASURE -DPLURALITY_MEASURE_STEP_MS=$(MEASURE_STEP_MS)" iso
+
+measure: measure-iso
 	BOOT_TEST_EXPECT="Plurality: measure complete" BOOT_TEST_TIMEOUT=$(MEASURE_TIMEOUT) BOOT_TEST_CPUS=$(MEASURE_CPUS) \
 		BOOT_TEST_MEMORY=$(MEASURE_MEMORY) BOOT_TEST_QEMU_ARGS="$(MEASURE_QEMU_ARGS)" \
 		tools/boot-test.sh $(BUILD)/measure/plurality.iso uefi $(OVMF)

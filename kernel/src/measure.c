@@ -230,10 +230,17 @@ static void measure_access(void)
 
 /* 2-5. Mutators that allocate, read, write and delete, against the GC thread */
 
+enum churn_role
+{
+    CHURN_ALLOCATOR,    /* allocates at the target rate, reads or writes a live object, keeps or deletes the new one */
+    CHURN_READER,       /* reads random objects of its live set, measuring each access; may replace every 16th one */
+};
+
 struct churn_mutator
 {
     uint64_t **slots;
     uint32_t slot_count;
+    enum churn_role role;
     uint64_t random;
     uint64_t allocated_bytes;       /* written by the mutator, read by the controller */
     uint64_t live_bytes;
@@ -241,15 +248,29 @@ struct churn_mutator
     uint64_t counted_accesses;      /* saw RSFlag */
     uint64_t latency_max_ns;
     uint64_t latency[HGC_HISTOGRAM_BUCKETS];
+    bool filled;                    /* the live set is full */
     bool out_of_memory;
     bool broken;
+};
+
+struct churn_parameters
+{
+    uint32_t allocators;
+    uint32_t readers;
+    uint32_t fraction_percent;      /* the share of new objects that replace a live one */
+    uint64_t target_mib;            /* of all allocators together; 0 = no limit */
+    bool gc;
+    bool readers_replace;           /* readers replace every 16th object they read */
+    uint32_t mark_batch_bytes;      /* 0 = default */
 };
 
 static struct
 {
     struct churn_mutator *mutators;
     uint32_t count;
-    uint32_t fraction_percent;      /* the share of new objects that replace a live one */
+    uint32_t allocators;
+    uint32_t fraction_percent;
+    bool readers_replace;
     uint64_t target_per_thread;     /* bytes per second; 0 = no limit */
     uint32_t generation;            /* changed with the target: the mutators restart their rate accounting */
     bool paused;
@@ -266,10 +287,39 @@ static uint64_t load(const uint64_t *counter)
     return __atomic_load_n(counter, __ATOMIC_RELAXED);
 }
 
-/* Reads (and with "write" changes) an object: its first word is its handle index, the second its version */
+/* A new object: its first word is its handle index, the second its version. NULL when out of memory */
+static uint64_t *new_object(struct hgc_hardware_thread *self, struct churn_mutator *mutator, uint64_t *length)
+{
+    uint32_t payload = MIN_PAYLOAD + (uint32_t)(next_random(&mutator->random) % (MAX_PAYLOAD - MIN_PAYLOAD));
+    enum hgc_status status;
+    uint64_t *handle = hgc_new(self, 16 + payload, &status);
+    if(handle == NULL)
+    {
+        mutator->out_of_memory = true;
+        return NULL;
+    }
+    *length = align_up(HGC_OBJECT_HEADER_SIZE + 16 + payload, 8);
+    struct hgc_access access = hgc_begin(handle);
+    ((uint64_t *)access.data)[0] = hgc_handle_index(handle);
+    hgc_end(access);
+    store(&mutator->allocated_bytes, mutator->allocated_bytes + *length);
+    return handle;
+}
+
+static uint64_t object_length(uint64_t *handle)
+{
+    struct hgc_access access = hgc_begin(handle);
+    uint64_t length = ((struct hgc_object_header *)(access.data - HGC_OBJECT_HEADER_SIZE))->length;
+    hgc_end(access);
+    return length;
+}
+
+/* Reads (and with "write" changes) an object and checks that it is the object of the handle */
 static void churn_access(struct churn_mutator *mutator, uint64_t *handle, bool write)
 {
-    uint64_t start = churn.record_latency ? time_now_ns() : 0;
+    /* Read once: the controller turns it on while the mutators run */
+    bool record = __atomic_load_n(&churn.record_latency, __ATOMIC_RELAXED);
+    uint64_t start = record ? time_now_ns() : 0;
     struct hgc_access access = hgc_begin(handle);
     uint64_t *data = (uint64_t *)access.data;
     if(data[0] != hgc_handle_index(handle))
@@ -281,7 +331,7 @@ static void churn_access(struct churn_mutator *mutator, uint64_t *handle, bool w
         data[1]++;
     }
     hgc_end(access);
-    if(churn.record_latency)
+    if(record)
     {
         uint64_t elapsed = time_now_ns() - start;
         mutator->latency[hgc_histogram_bucket(elapsed)]++;
@@ -291,9 +341,79 @@ static void churn_access(struct churn_mutator *mutator, uint64_t *handle, bool w
     mutator->accesses++;
 }
 
+/* Replaces the object of the slot with a new one */
+static bool replace(struct hgc_hardware_thread *self, struct churn_mutator *mutator, uint32_t slot, uint64_t *handle,
+    uint64_t length)
+{
+    uint64_t *old = mutator->slots[slot];
+    if(old != NULL)
+    {
+        store(&mutator->live_bytes, mutator->live_bytes - object_length(old));
+        hgc_delete(self, old);
+    }
+    mutator->slots[slot] = handle;
+    store(&mutator->live_bytes, mutator->live_bytes + length);
+    return true;
+}
+
+static void allocator_step(struct hgc_hardware_thread *self, struct churn_mutator *mutator)
+{
+    uint64_t length;
+    uint64_t *handle = new_object(self, mutator, &length);
+    if(handle == NULL)
+    {
+        return;
+    }
+    churn_access(mutator, handle, false);
+    /* A random live object: read 60%, write 40% */
+    uint32_t slot = (uint32_t)(next_random(&mutator->random) % mutator->slot_count);
+    if(mutator->slots[slot] != NULL)
+    {
+        churn_access(mutator, mutator->slots[slot], next_random(&mutator->random) % 10 >= 6);
+    }
+    /* Keep the new object in place of the old one, or delete it at once */
+    if(next_random(&mutator->random) % 100 < churn.fraction_percent)
+    {
+        replace(self, mutator, slot, handle, length);
+    }
+    else
+    {
+        hgc_delete(self, handle);
+    }
+}
+
+static void reader_step(struct hgc_hardware_thread *self, struct churn_mutator *mutator)
+{
+    uint32_t slot = (uint32_t)(next_random(&mutator->random) % mutator->slot_count);
+    churn_access(mutator, mutator->slots[slot], false);
+    if(churn.readers_replace && mutator->accesses % 16 == 0)
+    {
+        uint64_t length;
+        uint64_t *handle = new_object(self, mutator, &length);
+        if(handle != NULL)
+        {
+            replace(self, mutator, slot, handle, length);
+        }
+    }
+}
+
 static void churn_body(struct hgc_hardware_thread *self, void *argument)
 {
     struct churn_mutator *mutator = argument;
+    /* The live set is filled before the measurements, as in the prototype */
+    for(uint32_t slot = 0; slot < mutator->slot_count && !hgc_mutator_stop_requested(); slot++)
+    {
+        uint64_t length;
+        uint64_t *handle = new_object(self, mutator, &length);
+        if(handle == NULL)
+        {
+            break;
+        }
+        replace(self, mutator, slot, handle, length);
+        hgc_safepoint(self);
+    }
+    __atomic_store_n(&mutator->filled, true, __ATOMIC_RELEASE);
+
     uint32_t generation = UINT32_MAX;
     uint64_t start = 0;
     uint64_t base = 0;
@@ -304,6 +424,12 @@ static void churn_body(struct hgc_hardware_thread *self, void *argument)
             /* A sleeping mutator is not running: the GC does not wait for it */
             thread_sleep_ns(MS);
             generation = UINT32_MAX;
+            continue;
+        }
+        if(mutator->role == CHURN_READER)
+        {
+            reader_step(self, mutator);
+            hgc_safepoint(self);
             continue;
         }
         uint32_t current = __atomic_load_n(&churn.generation, __ATOMIC_ACQUIRE);
@@ -320,47 +446,7 @@ static void churn_body(struct hgc_hardware_thread *self, void *argument)
             thread_sleep_ns(MS);
             continue;
         }
-
-        uint32_t payload = MIN_PAYLOAD + (uint32_t)(next_random(&mutator->random) % (MAX_PAYLOAD - MIN_PAYLOAD));
-        enum hgc_status status;
-        uint64_t *handle = hgc_new(self, 16 + payload, &status);
-        if(handle == NULL)
-        {
-            mutator->out_of_memory = true;
-            break;
-        }
-        uint64_t length = align_up(HGC_OBJECT_HEADER_SIZE + 16 + payload, 8);
-        struct hgc_access access = hgc_begin(handle);
-        ((uint64_t *)access.data)[0] = hgc_handle_index(handle);
-        hgc_end(access);
-        churn_access(mutator, handle, false);
-        store(&mutator->allocated_bytes, mutator->allocated_bytes + length);
-
-        /* A random live object: read 60%, write 40% */
-        uint32_t slot = (uint32_t)(next_random(&mutator->random) % mutator->slot_count);
-        uint64_t *old = mutator->slots[slot];
-        if(old != NULL)
-        {
-            churn_access(mutator, old, next_random(&mutator->random) % 10 >= 6);
-        }
-        /* Keep the new object in place of the old one, or delete it at once */
-        if(next_random(&mutator->random) % 100 < churn.fraction_percent)
-        {
-            if(old != NULL)
-            {
-                struct hgc_access old_access = hgc_begin(old);
-                uint64_t old_length = ((struct hgc_object_header *)(old_access.data - HGC_OBJECT_HEADER_SIZE))->length;
-                hgc_end(old_access);
-                store(&mutator->live_bytes, mutator->live_bytes - old_length);
-                hgc_delete(self, old);
-            }
-            mutator->slots[slot] = handle;
-            store(&mutator->live_bytes, mutator->live_bytes + length);
-        }
-        else
-        {
-            hgc_delete(self, handle);
-        }
+        allocator_step(self, mutator);
         hgc_safepoint(self);
     }
 }
@@ -391,37 +477,61 @@ static bool churn_out_of_memory(void)
 
 static void set_target(uint64_t target_mib)
 {
-    __atomic_store_n(&churn.target_per_thread, target_mib * MIB / churn.count, __ATOMIC_RELAXED);
+    uint32_t allocators = churn.allocators > 0 ? churn.allocators : 1;
+    __atomic_store_n(&churn.target_per_thread, target_mib * MIB / allocators, __ATOMIC_RELAXED);
     __atomic_add_fetch(&churn.generation, 1, __ATOMIC_RELEASE);
 }
 
-static void start_churn(uint32_t fraction_percent, uint64_t target_mib, bool gc)
+/* Mutators of the measurements: one per CPU except the last one, which belongs to the GC */
+static uint32_t mutator_cpus(void)
 {
     uint32_t cpus = cpu_count();
-    churn.count = cpus > 1 ? cpus - 1 : 1;
-    churn.fraction_percent = fraction_percent;
+    return cpus > 1 ? cpus - 1 : 1;
+}
+
+/* Starts the runtime and the mutators and waits until their live sets are full. The live set of LIVE_OBJECTS objects
+ * is split between all mutators of the run */
+static void start_churn(const struct churn_parameters *parameters)
+{
+    churn.count = parameters->allocators + parameters->readers;
+    churn.allocators = parameters->allocators;
+    churn.fraction_percent = parameters->fraction_percent;
+    churn.readers_replace = parameters->readers_replace;
     churn.paused = false;
     churn.record_latency = false;
     struct hgc_config config = hgc_config_default();
     config.lower_space_size = lower_space(&config, 1024);
     config.mutator_count = churn.count;
+    if(parameters->mark_batch_bytes != 0)
+    {
+        config.mark_batch_bytes = parameters->mark_batch_bytes;
+    }
     if(hgc_init(&config) != HGC_OK)
     {
         panic("measure: hgc_init");
     }
     churn.mutators = kzalloc(churn.count * sizeof(struct churn_mutator));
-    set_target(target_mib);
-    if(gc)
+    set_target(parameters->target_mib);
+    if(parameters->gc)
     {
         hgc_start_gc_thread();
     }
+    uint32_t slots = LIVE_OBJECTS / (parameters->allocators + parameters->readers);
     for(uint32_t index = 0; index < churn.count; index++)
     {
         struct churn_mutator *mutator = &churn.mutators[index];
-        mutator->slot_count = LIVE_OBJECTS / churn.count;
+        mutator->role = index < parameters->readers ? CHURN_READER : CHURN_ALLOCATOR;
+        mutator->slot_count = slots;
         mutator->slots = kzalloc(mutator->slot_count * sizeof(uint64_t *));
         mutator->random = 0x9E3779B97F4A7C15ull * (index + 1);
-        hgc_start_mutator(index, churn_body, mutator, index % cpus);
+        hgc_start_mutator(index, churn_body, mutator, index % mutator_cpus());
+    }
+    for(uint32_t index = 0; index < churn.count; index++)
+    {
+        while(!__atomic_load_n(&churn.mutators[index].filled, __ATOMIC_ACQUIRE))
+        {
+            thread_sleep_ns(10 * MS);
+        }
     }
 }
 
@@ -451,6 +561,8 @@ struct step
     int64_t trend_mib;              /* slope of the free space, MiB/s */
     uint64_t free_min;
     uint64_t committed_max;
+    struct hgc_statistics before;
+    struct hgc_statistics after;
     bool out_of_memory;
 };
 
@@ -459,9 +571,9 @@ static struct step measure_step(uint64_t target_mib, uint64_t settle_ms, uint64_
 {
     set_target(target_mib);
     thread_sleep_ns(settle_ms * MS);
-    struct hgc_statistics before = hgc_statistics;
-    uint64_t allocated = total(offsetof(struct churn_mutator, allocated_bytes));
     struct step step = { .free_min = UINT64_MAX };
+    step.before = hgc_statistics;
+    uint64_t allocated = total(offsetof(struct churn_mutator, allocated_bytes));
     /* Least squares over the samples: x in ms, y in KiB */
     int64_t count = 0, sum_x = 0, sum_y = 0, sum_xx = 0, sum_xy = 0;
     uint64_t start = time_now_ns();
@@ -486,17 +598,17 @@ static struct step measure_step(uint64_t target_mib, uint64_t settle_ms, uint64_
         thread_sleep_ns(SAMPLE_MS * MS);
     }
     step.elapsed_ns = time_now_ns() - start;
-    struct hgc_statistics after = hgc_statistics;
+    step.after = hgc_statistics;
     step.allocated = total(offsetof(struct churn_mutator, allocated_bytes)) - allocated;
-    step.moved = after.moved_bytes - before.moved_bytes;
-    step.busy_ns = after.busy_ns - before.busy_ns;
+    step.moved = step.after.moved_bytes - step.before.moved_bytes;
+    step.busy_ns = step.after.busy_ns - step.before.busy_ns;
     for(int phase = 0; phase < HGC_PHASE_COUNT; phase++)
     {
-        step.phase_ns[phase] = after.phase_ns[phase] - before.phase_ns[phase];
+        step.phase_ns[phase] = step.after.phase_ns[phase] - step.before.phase_ns[phase];
     }
-    step.waits = after.backpressure_waits - before.backpressure_waits;
-    step.handle_waits = after.handle_table_waits - before.handle_table_waits;
-    step.wait_ns = after.backpressure_wait_ns - before.backpressure_wait_ns;
+    step.waits = step.after.backpressure_waits - step.before.backpressure_waits;
+    step.handle_waits = step.after.handle_table_waits - step.before.handle_table_waits;
+    step.wait_ns = step.after.backpressure_wait_ns - step.before.backpressure_wait_ns;
     int64_t variance = count * sum_xx - sum_x * sum_x;
     /* KiB/ms to MiB/s: x 1000 / 1024 */
     step.trend_mib = variance == 0 ? 0 : (count * sum_xy - sum_x * sum_y) * 1000 / 1024 / variance;
@@ -524,13 +636,13 @@ static bool print_step(const char *target_text, uint64_t target_mib, const struc
 
 static void measure_allocation_rate(void)
 {
-    uint32_t cpus = cpu_count();
+    uint32_t mutators = mutator_cpus();
     kprintf("\n## 2. Темп алокацій, з яким справляється один GC-потік\n\n");
-    kprintf("Мутаторів: %u, GC на окремому ядрі; %u слотів живих об'єктів по %u–%u Б корисного навантаження, нижній простір "
-        "1024 МіБ, крок %u мс після %u мс встановлення. Встигає: досягнуто ≥ 95 %% цілі, без очікувань GC, тренд "
-        "вільного місця вище −max(8 МіБ/с, 2 %% цілі). Час циклу й фази записуються, коли вони закінчуються, тож довгий "
-        "цикл може дати понад 100 %% у кроці.\n", cpus > 1 ? cpus - 1 : 1, LIVE_OBJECTS, MIN_PAYLOAD,
-        MAX_PAYLOAD, PLURALITY_MEASURE_STEP_MS, SETTLE_MS);
+    kprintf("Мутаторів: %u, GC на окремому ядрі; живий набір — %u об'єктів по %u–%u Б даних, заповнюється до вимірювань; "
+        "нижній простір 1 ГіБ; крок %u мс після %u мс встановлення. Встигає: досягнуто ≥ 95 %% цілі, без очікувань GC, "
+        "тренд вільного місця вище −max(8 МіБ/с, 2 %% цілі). Час циклу й фази записуються, коли вони закінчуються, тож "
+        "довгий цикл може дати понад 100 %% у кроці.\n", mutators, LIVE_OBJECTS, MIN_PAYLOAD, MAX_PAYLOAD,
+        PLURALITY_MEASURE_STEP_MS, SETTLE_MS);
     static const uint32_t fractions[] = { 1, 10, 30 };
     for(int fraction = 0; fraction < 3; fraction++)
     {
@@ -539,7 +651,9 @@ static void measure_allocation_rate(void)
             "ущільнення | Очікувань GC (таблиця handle) | Чекали, мс | Тренд вільного, MiB/s | Вільне min, MiB | Встигає |\n");
         kprintf("|---:|---:|---:|---:|---|---:|---:|---:|---:|:---:|\n");
         uint64_t target = 128;
-        start_churn(fractions[fraction], target, true);
+        struct churn_parameters parameters = { .allocators = mutators, .fraction_percent = fractions[fraction],
+            .target_mib = target, .gc = true };
+        start_churn(&parameters);
         int failures = 0;
         bool out_of_memory = false;
         while(failures < 2 && target <= 20000)
@@ -565,33 +679,30 @@ static void measure_allocation_rate(void)
     }
 }
 
-/* 3-5: latency of the accesses, safepoint waits and memory at one rate, with and without the GC */
+/* 3. Readers measure every access, with and without the GC (section 3 of the prototype results) */
 static void measure_latency(void)
 {
-    const uint64_t rate = 128;
-    uint64_t step_ms = PLURALITY_MEASURE_STEP_MS < 3000 ? PLURALITY_MEASURE_STEP_MS : 3000;
+    uint32_t mutators = mutator_cpus();
+    uint32_t readers = mutators / 2 > 0 ? mutators / 2 : 1;
+    uint32_t allocators = mutators - readers;
     kprintf("\n## 3. Затримка доступу\n\n");
-    kprintf("Живі 10 %%, %lu MiB/s, %lu мс. Час від `hgc_begin` до `hgc_end` кожного звернення, межі "
-        "гістограми — степені двійки. Без GC купа лише росте.\n\n", rate, step_ms);
+    kprintf("%u читачі звертаються до випадкових об'єктів свого живого набору й міряють кожне звернення (від `hgc_begin` "
+        "до `hgc_end`); з GC ще %u мутатори алокують разом 256 МіБ/с (живі 10 %%), а читачі замінюють кожен 16-й "
+        "прочитаний об'єкт новим. Без GC — ті самі читачі без алокацій і без GC-потоку. %u мс на режим. Перцентилі — "
+        "верхні межі кошиків-степенів двійки.\n\n", readers, allocators, PLURALITY_MEASURE_STEP_MS);
     kprintf("| Режим | Звернень | p50 | p99 | p99.9 | p99.99 | max | Бачив RSFlag |\n|---|---:|---:|---:|---:|---:|---:|---:|\n");
-    struct step with_gc = { 0 };
-    struct hgc_statistics before = { 0 };
-    struct hgc_statistics after = { 0 };
-    uint64_t live = 0;
-    uint64_t baseline = committed_bytes();
-    uint64_t rest = 0;
     for(int gc = 0; gc < 2; gc++)
     {
-        start_churn(10, rate, gc);
+        struct churn_parameters parameters = { .allocators = gc ? allocators : 0, .readers = readers,
+            .fraction_percent = 10, .target_mib = 256, .gc = gc, .readers_replace = gc };
+        start_churn(&parameters);
         thread_sleep_ns(SETTLE_MS * MS);
         churn.record_latency = true;
-        before = hgc_statistics;
-        struct step step = measure_step(rate, 0, step_ms);
+        struct step step = measure_step(256, 0, PLURALITY_MEASURE_STEP_MS);
         churn.record_latency = false;
-        after = hgc_statistics;
         uint64_t histogram[HGC_HISTOGRAM_BUCKETS] = { 0 };
         uint64_t accesses = 0, counted = 0, max = 0;
-        for(uint32_t index = 0; index < churn.count; index++)
+        for(uint32_t index = 0; index < readers; index++)
         {
             struct churn_mutator *mutator = &churn.mutators[index];
             for(int bucket = 0; bucket < HGC_HISTOGRAM_BUCKETS; bucket++)
@@ -602,17 +713,55 @@ static void measure_latency(void)
             counted += mutator->counted_accesses;
             max = mutator->latency_max_ns > max ? mutator->latency_max_ns : max;
         }
-        char b[6][24];
+        char b[5][24];
         kprintf("| %s | %lu | %s | %s | %s | %s | %s | %lu.%03lu %% |%s\n", gc ? "GC працює" : "без GC", accesses,
             format_ns(b[0], 24, percentile(histogram, 500000)), format_ns(b[1], 24, percentile(histogram, 990000)),
             format_ns(b[2], 24, percentile(histogram, 999000)), format_ns(b[3], 24, percentile(histogram, 999900)),
             format_ns(b[4], 24, max), accesses == 0 ? 0 : counted * 100 / accesses,
             accesses == 0 ? 0 : counted * 100000 / accesses % 1000, step.out_of_memory ? " **OOM**" : "");
-        if(gc)
+        stop_churn();
+    }
+}
+
+/* 4. Safepoint waits of the GC thread for several batch sizes; 5. memory under the load and at rest */
+static void measure_safepoints_and_memory(void)
+{
+    uint32_t mutators = mutator_cpus();
+    kprintf("\n## 4. Очікування safepoint'ів GC-потоком\n\n");
+    kprintf("%u мутаторів алокують разом 256 МіБ/с (живі 10 %%), %u мс на точку. max — найбільше очікування за точку.\n\n",
+        mutators, PLURALITY_MEASURE_STEP_MS);
+    kprintf("| Мутаторів | MarkBatchBytes | Очікувань/с | Середнє | p50 | p99 | max | Частка часу GC | GC зайнятий | "
+        "Алоковано, MiB/s | Переміщено, MiB/s |\n|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
+    static const uint32_t batches[] = { 64 << 10, 256 << 10, 1024 << 10 };
+    uint64_t live = 0, peak = 0, rest = 0;
+    uint64_t baseline = committed_bytes();
+    for(int batch = 0; batch < 3; batch++)
+    {
+        struct churn_parameters parameters = { .allocators = mutators, .fraction_percent = 10, .target_mib = 256,
+            .gc = true, .mark_batch_bytes = batches[batch] };
+        start_churn(&parameters);
+        struct step step = measure_step(256, SETTLE_MS, PLURALITY_MEASURE_STEP_MS);
+        uint64_t waits = step.after.safepoint_waits - step.before.safepoint_waits;
+        uint64_t wait_ns = step.after.safepoint_wait_ns - step.before.safepoint_wait_ns;
+        uint64_t histogram[HGC_HISTOGRAM_BUCKETS];
+        uint64_t max_bucket = 0;
+        for(int bucket = 0; bucket < HGC_HISTOGRAM_BUCKETS; bucket++)
         {
-            with_gc = step;
+            histogram[bucket] = step.after.safepoint_histogram[bucket] - step.before.safepoint_histogram[bucket];
+            max_bucket = histogram[bucket] != 0 ? (uint64_t)bucket : max_bucket;
+        }
+        char b[4][24];
+        kprintf("| %u | %u KiB | %lu | %s | %s | %s | < %s | %lu %% | %lu %% | %lu | %lu |\n", mutators,
+            batches[batch] >> 10, waits * 1000 / (step.elapsed_ns / MS + 1),
+            format_ns(b[0], 24, waits == 0 ? 0 : wait_ns / waits), format_ns(b[1], 24, percentile(histogram, 500000)),
+            format_ns(b[2], 24, percentile(histogram, 990000)), format_ns(b[3], 24, (uint64_t)1 << max_bucket),
+            percent(wait_ns, step.busy_ns), percent(step.busy_ns, step.elapsed_ns),
+            mib_per_second(step.allocated, step.elapsed_ns), mib_per_second(step.moved, step.elapsed_ns));
+        if(batches[batch] == hgc_config_default().mark_batch_bytes)
+        {
             /* Memory at rest: the mutators stop allocating and keep their objects; the GC decommits after its delay */
             live = total(offsetof(struct churn_mutator, live_bytes));
+            peak = step.committed_max;
             __atomic_store_n(&churn.paused, true, __ATOMIC_RELEASE);
             thread_sleep_ns((hgc.config.decommit_delay_ms + 1500) * MS);
             rest = committed_bytes();
@@ -620,29 +769,13 @@ static void measure_latency(void)
         stop_churn();
     }
 
-    kprintf("\n## 4. Очікування safepoint'ів GC-потоком\n\n");
-    uint64_t waits = after.safepoint_waits - before.safepoint_waits;
-    uint64_t histogram[HGC_HISTOGRAM_BUCKETS];
-    for(int bucket = 0; bucket < HGC_HISTOGRAM_BUCKETS; bucket++)
-    {
-        histogram[bucket] = after.safepoint_histogram[bucket] - before.safepoint_histogram[bucket];
-    }
-    char b[4][24];
-    kprintf("| Мутаторів | MarkBatchBytes | Очікувань/с | Середнє | p50 | p99 | max (за весь прогін) | Частка часу GC | GC зайнятий |\n");
-    kprintf("|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n");
-    uint64_t wait_ns = after.safepoint_wait_ns - before.safepoint_wait_ns;
-    kprintf("| %u | %u KiB | %lu | %s | %s | %s | %s | %lu %% | %lu %% |\n", churn.count, hgc_config_default().mark_batch_bytes / 1024,
-        waits * 1000 / (with_gc.elapsed_ns / MS + 1), format_ns(b[0], 24, waits == 0 ? 0 : wait_ns / waits),
-        format_ns(b[1], 24, percentile(histogram, 500000)), format_ns(b[2], 24, percentile(histogram, 990000)),
-        format_ns(b[3], 24, after.safepoint_wait_max_ns), percent(wait_ns, with_gc.busy_ns),
-        percent(with_gc.busy_ns, with_gc.elapsed_ns));
-
     kprintf("\n## 5. Пам'ять\n\n");
-    kprintf("Закомічена фізична пам'ять понад ту, що була до старту (ядро, таблиці сторінок, купи HandleGC).\n\n");
+    kprintf("Той самий прогін з порцією 256 КіБ: закомічена фізична пам'ять понад ту, що була до старту (купи й таблиця "
+        "handle HandleGC, таблиці сторінок, масиви слотів вимірювання), під навантаженням і після того, як мутатори "
+        "перестали алокувати й минула затримка decommit.\n\n");
     kprintf("| Живих даних, MiB | Під навантаженням max, MiB | У спокої через %u мс, MiB |\n|---:|---:|---:|\n",
         hgc_config_default().decommit_delay_ms + 1500);
-    kprintf("| %lu | %lu | %lu |\n", live / MIB,
-        with_gc.committed_max > baseline ? (with_gc.committed_max - baseline) / MIB : 0,
+    kprintf("| %lu | %lu | %lu |\n", live / MIB, peak > baseline ? (peak - baseline) / MIB : 0,
         rest > baseline ? (rest - baseline) / MIB : 0);
 }
 
@@ -683,6 +816,7 @@ void measure_all(void)
     measure_access();
     measure_allocation_rate();
     measure_latency();
+    measure_safepoints_and_memory();
     kprintf("=== measure end\n");
     kprintf("Plurality: measure complete\n");
 }

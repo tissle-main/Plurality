@@ -27,7 +27,8 @@
 - `make test-large-memory` — те саме, що `make test`, на 6 ГіБ (пам'ять вище 4 ГіБ). `BOOT_TEST_MEMORY` задає пам'ять.
 - `make test-cpus` — 1 і 16 ядер (типово тести йдуть на 4; `BOOT_TEST_CPUS`).
 - `make measure` — вимірювання HandleGC (`measure.h`) у `build/measure/results.md`; під TCG цифри перевіряють лише
-  вимірювання, порівнювати з прототипом — лише з апаратним прискоренням (`MEASURE_QEMU_ARGS`) або на залізі.
+  вимірювання. Справжні — `make measure-iso`, потім у Windows `tools\measure-whpx.ps1` (QEMU для Windows з WHPX, лише
+  BIOS; ядро бачить гіпервізор, TSC «не invariant»). Міряти на вільній машині, результати — `docs/results/`.
 - `make limine` — бінарний реліз Limine у `third_party/limine` (версія — `LIMINE_VERSION` у `Makefile`; каталог не в git).
 
 ## Стиль коду

@@ -3,8 +3,8 @@
 
 /*
  * The four functions a freestanding compiler may call on its own (struct copies, zeroing).
- * memcpy and memset use "rep movsb/stosb": fast on every x86-64 since Ivy Bridge (ERMSB), and the kernel zeroes
- * whole 2 MiB pages
+ * memcpy, memset and memmove (forward) use "rep movsb/stosb": fast on every x86-64 since Ivy Bridge (ERMSB), and the
+ * kernel zeroes whole 2 MiB pages
  */
 
 void *memcpy(void *restrict destination, const void *restrict source, size_t count)
@@ -25,12 +25,11 @@ void *memmove(void *destination, const void *source, size_t count)
 {
     uint8_t *to = destination;
     const uint8_t *from = source;
-    if(to < from)
+    if(to <= from || to >= from + count)
     {
-        for(size_t index = 0; index < count; index++)
-        {
-            to[index] = from[index];
-        }
+        /* A forward copy is right when the destination is below the source, even if they overlap: "rep movsb" copies
+         * byte after byte in order. HandleGC moves every object this way */
+        __asm__ volatile("rep movsb" : "+D"(to), "+S"(from), "+c"(count) : : "memory");
     }
     else
     {
