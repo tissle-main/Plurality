@@ -46,6 +46,12 @@ bool vmm_translate(uint64_t virtual_address, uint64_t *physical, unsigned *flags
 bool vmm_commit(uint64_t virtual_address, uint64_t size, unsigned flags);
 bool vmm_commit_large(uint64_t virtual_address, uint64_t size, unsigned flags);
 
+/*
+ * vmm_commit for 4 KiB pages that skips the pages already mapped (HandleGC commits ranges that may be partly committed).
+ * On failure the pages mapped so far stay mapped
+ */
+bool vmm_commit_missing(uint64_t virtual_address, uint64_t size, unsigned flags);
+
 /* Unmaps [virtual_address, virtual_address + size) and frees the frames, of either page size. Unmapped holes are skipped */
 void vmm_decommit(uint64_t virtual_address, uint64_t size);
 

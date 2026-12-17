@@ -48,7 +48,10 @@ struct event
 struct thread
 {
     uint64_t saved_rsp;             /* while switched out */
-    struct thread *next;            /* run queue, sleepers or the waiters of an event */
+    struct thread *next;            /* run queue */
+    struct thread *sleep_next;      /* sleepers of its CPU */
+    struct thread *wait_next;       /* waiters of an event or a wait queue */
+    bool in_sleepers;
     struct thread *all_next;        /* every thread except the idle ones */
     struct cpu *cpu;
     enum thread_state state;
@@ -60,6 +63,7 @@ struct thread
     void *argument;
     uint64_t stack_top;
     bool running;                   /* on its CPU now; read by safepoint_wait */
+    bool safepoint_parked;          /* safepoint_park */
     uint64_t safepoint_epoch;       /* the last epoch it polled */
     struct event exited;
     char name[24];
@@ -94,3 +98,20 @@ static inline struct thread *thread_current(void)
 
 void event_wait(struct event *event);
 void event_signal(struct event *event);
+
+/* Threads waiting for a condition that other threads change, then wake the queue */
+struct waitqueue
+{
+    struct spinlock lock;
+    struct thread *waiters;
+};
+
+#define WAITQUEUE_INIT { .lock = SPINLOCK_INIT, .waiters = NULL }
+
+/*
+ * Waits until condition(argument) is true or the timeout passes (0 = no timeout); returns the condition. The condition
+ * is checked under the queue lock with interrupts disabled: it must only read memory. Whoever makes it true wakes the
+ * queue after the change
+ */
+bool waitqueue_wait(struct waitqueue *queue, bool (*condition)(void *argument), void *argument, uint64_t timeout_ns);
+void waitqueue_wake_all(struct waitqueue *queue);

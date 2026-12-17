@@ -74,6 +74,24 @@ static bool ready_at_least(struct cpu *cpu, int priority)
     return false;
 }
 
+static void add_sleeper(struct cpu *cpu, struct thread *thread)
+{
+    thread->sleep_next = cpu->sleepers;
+    cpu->sleepers = thread;
+    thread->in_sleepers = true;
+}
+
+static void remove_sleeper(struct cpu *cpu, struct thread *thread)
+{
+    struct thread **link = &cpu->sleepers;
+    while(*link != thread)
+    {
+        link = &(*link)->sleep_next;
+    }
+    *link = thread->sleep_next;
+    thread->in_sleepers = false;
+}
+
 /* The thread should run before the current one of its CPU */
 static bool preempts(struct cpu *cpu, struct thread *thread)
 {
@@ -163,6 +181,10 @@ static void wake(struct thread *thread)
     bool woken = thread->state == THREAD_BLOCKED;
     if(woken)
     {
+        if(thread->in_sleepers)
+        {
+            remove_sleeper(cpu, thread);
+        }
         thread->state = THREAD_READY;
         enqueue(cpu, thread);
         if(preempts(cpu, thread))
@@ -206,7 +228,8 @@ void sched_tick(void)
         struct thread *sleeper = *link;
         if(sleeper->wake_time <= now)
         {
-            *link = sleeper->next;
+            *link = sleeper->sleep_next;
+            sleeper->in_sleepers = false;
             sleeper->state = THREAD_READY;
             enqueue(cpu, sleeper);
             if(preempts(cpu, sleeper))
@@ -216,7 +239,7 @@ void sched_tick(void)
         }
         else
         {
-            link = &sleeper->next;
+            link = &sleeper->sleep_next;
         }
     }
     if(cpu->quantum_left > 0)
@@ -363,8 +386,7 @@ void thread_sleep_ns(uint64_t nanoseconds)
     thread->wake_time = time_now_ns() + nanoseconds;
     spinlock_acquire_raw(&cpu->queue_lock);
     thread->state = THREAD_BLOCKED;
-    thread->next = cpu->sleepers;
-    cpu->sleepers = thread;
+    add_sleeper(cpu, thread);
     spinlock_release_raw(&cpu->queue_lock);
     schedule();
     interrupts_restore(flags);
@@ -379,7 +401,7 @@ void event_wait(struct event *event)
         return;
     }
     struct thread *thread = thread_current();
-    thread->next = event->waiters;
+    thread->wait_next = event->waiters;
     event->waiters = thread;
     /* Blocked before the event lock is released: a signal in between finds it blocked and wakes it */
     spinlock_acquire_raw(&thread->cpu->queue_lock);
@@ -399,11 +421,73 @@ void event_signal(struct event *event)
     spinlock_release_raw(&event->lock);
     while(waiter != NULL)
     {
-        struct thread *next = waiter->next;
+        struct thread *next = waiter->wait_next;
         wake(waiter);
         waiter = next;
     }
     interrupts_restore(flags);
+}
+
+bool waitqueue_wait(struct waitqueue *queue, bool (*condition)(void *argument), void *argument, uint64_t timeout_ns)
+{
+    uint64_t deadline = timeout_ns == 0 ? 0 : time_now_ns() + timeout_ns;
+    for(;;)
+    {
+        uint64_t flags = spinlock_lock_irqsave(&queue->lock);
+        if(condition(argument))
+        {
+            spinlock_unlock_irqrestore(&queue->lock, flags);
+            return true;
+        }
+        if(deadline != 0 && time_now_ns() >= deadline)
+        {
+            spinlock_unlock_irqrestore(&queue->lock, flags);
+            return false;
+        }
+        struct thread *thread = thread_current();
+        struct cpu *cpu = thread->cpu;
+        thread->wait_next = queue->waiters;
+        queue->waiters = thread;
+        spinlock_acquire_raw(&cpu->queue_lock);
+        thread->state = THREAD_BLOCKED;
+        if(deadline != 0)
+        {
+            thread->wake_time = deadline;
+            add_sleeper(cpu, thread);
+        }
+        spinlock_release_raw(&cpu->queue_lock);
+        spinlock_release_raw(&queue->lock);
+        schedule();
+
+        /* Woken by the timeout: still in the queue */
+        spinlock_acquire_raw(&queue->lock);
+        struct thread **link = &queue->waiters;
+        while(*link != NULL && *link != thread)
+        {
+            link = &(*link)->wait_next;
+        }
+        if(*link == thread)
+        {
+            *link = thread->wait_next;
+        }
+        spinlock_release_raw(&queue->lock);
+        interrupts_restore(flags);
+    }
+}
+
+void waitqueue_wake_all(struct waitqueue *queue)
+{
+    /* Wakes under the queue lock: a waiter that timed out removes itself under it too, so the list stays whole */
+    uint64_t flags = spinlock_lock_irqsave(&queue->lock);
+    struct thread *waiter = queue->waiters;
+    queue->waiters = NULL;
+    while(waiter != NULL)
+    {
+        struct thread *next = waiter->wait_next;
+        wake(waiter);
+        waiter = next;
+    }
+    spinlock_unlock_irqrestore(&queue->lock, flags);
 }
 
 static void idle_loop(void *argument)
@@ -471,6 +555,20 @@ void safepoint_poll(void)
     __atomic_store_n(&thread->safepoint_epoch, __atomic_load_n(&safepoint_epoch, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 }
 
+void safepoint_park(void)
+{
+    safepoint_poll();
+    __atomic_store_n(&thread_current()->safepoint_parked, true, __ATOMIC_SEQ_CST);
+}
+
+void safepoint_unpark(void)
+{
+    /* Dekker with safepoint_wait: the GC advances the epoch, then reads the flag. If it saw the flag set, the poll
+     * below sees its epoch */
+    __atomic_store_n(&thread_current()->safepoint_parked, false, __ATOMIC_SEQ_CST);
+    safepoint_poll();
+}
+
 uint64_t safepoint_epoch_advance(void)
 {
     return __atomic_add_fetch(&safepoint_epoch, 1, __ATOMIC_SEQ_CST);
@@ -480,6 +578,7 @@ uint64_t safepoint_epoch_advance(void)
 static bool blocks_safepoint(const struct thread *thread, uint64_t epoch)
 {
     return (thread->flags & THREAD_MUTATOR) != 0
+        && !__atomic_load_n(&thread->safepoint_parked, __ATOMIC_SEQ_CST)
         && __atomic_load_n(&thread->safepoint_epoch, __ATOMIC_ACQUIRE) < epoch
         && __atomic_load_n(&thread->running, __ATOMIC_SEQ_CST);
 }

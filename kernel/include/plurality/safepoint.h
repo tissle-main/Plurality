@@ -28,6 +28,13 @@ static inline void object_access_end(void)
 /* The mutator reached a safepoint: it has seen every epoch up to the current one */
 void safepoint_poll(void);
 
+/*
+ * The mutator is idle (holds no object addresses) and the GC does not wait for it even while it runs, until unpark.
+ * Park polls first; unpark polls after clearing the flag. No object access may be open while parked
+ */
+void safepoint_park(void);
+void safepoint_unpark(void);
+
 /* GC: starts a new epoch and returns it */
 uint64_t safepoint_epoch_advance(void);
 

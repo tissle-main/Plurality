@@ -227,12 +227,57 @@ void vmm_map_large_page(uint64_t virtual_address, uint64_t physical, unsigned fl
     }
 }
 
-/* Clears the leaf of the expected level and returns its frame; 0 if nothing is mapped */
 static void invalidate_page(void *address)
 {
     invlpg((uint64_t)address);
 }
 
+struct flush_range
+{
+    uint64_t start;
+    uint64_t end;
+};
+
+/* Above this many pages a CPU reloads CR3 instead (the kernel maps nothing global) */
+enum { FLUSH_PAGE_LIMIT = 64 };
+
+static void invalidate_range(void *argument)
+{
+    const struct flush_range *range = argument;
+    if((range->end - range->start) / PAGE_SIZE > FLUSH_PAGE_LIMIT)
+    {
+        write_cr3(read_cr3());
+        return;
+    }
+    for(uint64_t address = range->start; address < range->end; address += PAGE_SIZE)
+    {
+        invlpg(address);
+    }
+}
+
+/* Clears the leaf of the expected level and returns its frame; 0 if nothing is mapped. No shootdown */
+static uint64_t clear_leaf(uint64_t virtual_address, int expected_level)
+{
+    spinlock_lock(&lock);
+    int level;
+    uint64_t *entry = find_leaf(root_physical, virtual_address, &level);
+    uint64_t physical = 0;
+    if(entry != NULL)
+    {
+        if(level != expected_level)
+        {
+            spinlock_unlock(&lock);
+            panic("vmm: unmap of %016lx with the wrong page size", virtual_address);
+        }
+        physical = *entry & (level == LEVEL_DIRECTORY ? PTE_LARGE_ADDRESS : PTE_ADDRESS);
+        *entry = 0;
+        invlpg(virtual_address);
+    }
+    spinlock_unlock(&lock);
+    return physical;
+}
+
+/* Clears the leaf of the expected level and returns its frame; 0 if nothing is mapped */
 static uint64_t unmap_one(uint64_t virtual_address, int expected_level)
 {
     spinlock_lock(&lock);
@@ -322,6 +367,40 @@ static bool commit(uint64_t virtual_address, uint64_t size, unsigned flags, bool
     return true;
 }
 
+bool vmm_commit_missing(uint64_t virtual_address, uint64_t size, unsigned flags)
+{
+    if(virtual_address % PAGE_SIZE != 0 || size % PAGE_SIZE != 0)
+    {
+        panic("vmm: misaligned commit %016lx + %lx", virtual_address, size);
+    }
+    for(uint64_t address = virtual_address; address < virtual_address + size; address += PAGE_SIZE)
+    {
+        int level;
+        spinlock_lock(&lock);
+        bool mapped = find_leaf(root_physical, address, &level) != NULL;
+        spinlock_unlock(&lock);
+        if(mapped)
+        {
+            continue;
+        }
+        uint64_t physical = pmm_alloc_page();
+        if(physical == 0)
+        {
+            return false;
+        }
+        memset(phys_to_virt(physical), 0, PAGE_SIZE);
+        spinlock_lock(&lock);
+        enum map_result result = map_one(root_physical, address, physical, flags, LEVEL_TABLE);
+        spinlock_unlock(&lock);
+        if(result != MAP_OK)
+        {
+            pmm_free_page(physical);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool vmm_commit(uint64_t virtual_address, uint64_t size, unsigned flags)
 {
     return commit(virtual_address, size, flags, false);
@@ -332,10 +411,40 @@ bool vmm_commit_large(uint64_t virtual_address, uint64_t size, unsigned flags)
     return commit(virtual_address, size, flags, true);
 }
 
+/*
+ * Frames of unmapped pages wait in a batch until one shootdown covers them all: a decommit of a region of HandleGC
+ * would otherwise send an IPI per page
+ */
+enum { DECOMMIT_BATCH = 64 };
+
+struct decommit_batch
+{
+    struct flush_range range;
+    uint32_t count;
+    uint64_t frames[DECOMMIT_BATCH];
+    bool large[DECOMMIT_BATCH];
+};
+
+static void flush_batch(struct decommit_batch *batch)
+{
+    if(batch->count == 0)
+    {
+        return;
+    }
+    smp_call_others(invalidate_range, &batch->range);
+    for(uint32_t index = 0; index < batch->count; index++)
+    {
+        batch->large[index] ? pmm_free_large_page(batch->frames[index]) : pmm_free_page(batch->frames[index]);
+    }
+    batch->count = 0;
+}
+
 void vmm_decommit(uint64_t virtual_address, uint64_t size)
 {
     uint64_t end = virtual_address + size;
     uint64_t address = virtual_address;
+    struct decommit_batch batch;
+    batch.count = 0;
     while(address < end)
     {
         spinlock_lock(&lock);
@@ -347,21 +456,27 @@ void vmm_decommit(uint64_t virtual_address, uint64_t size)
             address += PAGE_SIZE;
             continue;
         }
-        if(level == LEVEL_DIRECTORY)
+        bool large = level == LEVEL_DIRECTORY;
+        if(large && (address % LARGE_PAGE_SIZE != 0 || address + LARGE_PAGE_SIZE > end))
         {
-            if(address % LARGE_PAGE_SIZE != 0 || address + LARGE_PAGE_SIZE > end)
-            {
-                panic("vmm: decommit of a part of the 2 MiB page at %016lx", align_down(address, LARGE_PAGE_SIZE));
-            }
-            pmm_free_large_page(vmm_unmap_large_page(address));
-            address += LARGE_PAGE_SIZE;
+            panic("vmm: decommit of a part of the 2 MiB page at %016lx", align_down(address, LARGE_PAGE_SIZE));
         }
-        else
+        uint64_t page_size = large ? LARGE_PAGE_SIZE : PAGE_SIZE;
+        if(batch.count == 0)
         {
-            pmm_free_page(vmm_unmap_page(address));
-            address += PAGE_SIZE;
+            batch.range.start = address;
+        }
+        batch.frames[batch.count] = clear_leaf(address, level);
+        batch.large[batch.count] = large;
+        batch.count++;
+        address += page_size;
+        batch.range.end = address;
+        if(batch.count == DECOMMIT_BATCH)
+        {
+            flush_batch(&batch);
         }
     }
+    flush_batch(&batch);
 }
 
 static uint64_t mmio_next = KERNEL_MMIO_BASE;
