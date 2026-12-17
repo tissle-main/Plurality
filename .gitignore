@@ -424,3 +424,7 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# Plurality: build output and the Limine binary release (fetched by "make limine")
+build/
+third_party/
