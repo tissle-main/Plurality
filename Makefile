@@ -31,7 +31,7 @@ OBJECTS := $(patsubst kernel/src/%,$(BUILD)/obj/%.o,$(SOURCES))
 QEMU := qemu-system-x86_64
 QEMU_FLAGS := -M q35 -m 512M -smp 4 -no-reboot -no-shutdown
 
-.PHONY: all iso limine run run-uefi test test-crash test-large-memory clean distclean
+.PHONY: all iso limine run run-uefi test test-crash test-large-memory test-cpus clean distclean
 
 all: $(ISO)
 
@@ -89,6 +89,11 @@ test: $(ISO)
 test-large-memory: $(ISO)
 	BOOT_TEST_MEMORY=6G BOOT_TEST_TIMEOUT=60 tools/boot-test.sh $(ISO) bios
 	BOOT_TEST_MEMORY=6G BOOT_TEST_TIMEOUT=60 tools/boot-test.sh $(ISO) uefi $(OVMF)
+
+# One CPU (no other CPU to start or call) and many (16)
+test-cpus: $(ISO)
+	BOOT_TEST_CPUS=1 tools/boot-test.sh $(ISO) bios
+	BOOT_TEST_CPUS=16 BOOT_TEST_TIMEOUT=60 tools/boot-test.sh $(ISO) uefi $(OVMF)
 
 # Kernels that crash on purpose (see selftest_crash): each must print the dump and stop instead of rebooting
 test-crash:

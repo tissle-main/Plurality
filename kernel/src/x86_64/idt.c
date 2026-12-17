@@ -60,7 +60,11 @@ void idt_init(void)
     set_gate(VECTOR_DOUBLE_FAULT, IST_DOUBLE_FAULT);
     set_gate(VECTOR_NMI, IST_NMI);
     set_gate(VECTOR_MACHINE_CHECK, IST_MACHINE_CHECK);
+    idt_load();
+}
 
+void idt_load(void)
+{
     struct descriptor_table_register idtr = { .limit = sizeof(idt) - 1, .base = (uint64_t)idt };
     __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");
 }

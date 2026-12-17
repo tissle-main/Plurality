@@ -33,6 +33,13 @@ static inline uint64_t read_cr4(void)
     return value;
 }
 
+static inline void write_cr0(uint64_t value)
+{
+    __asm__ volatile("mov %0, %%cr0" : : "r"(value) : "memory");
+}
+
+#define CR0_WRITE_PROTECT ((uint64_t)1 << 16)
+
 static inline void write_cr3(uint64_t value)
 {
     __asm__ volatile("mov %0, %%cr3" : : "r"(value) : "memory");

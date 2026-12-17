@@ -21,7 +21,10 @@ void time_init(void);
 /* Nanoseconds since time_init; never decreases on one CPU */
 uint64_t time_now_ns(void);
 
-/* Timer ticks since time_init on the boot CPU */
+/* Starts the periodic tick on the calling CPU, with the calibration of time_init */
+void time_start_tick(void);
+
+/* Timer ticks of the calling CPU since its tick started */
 uint64_t time_ticks(void);
 
 /* Waits at least the given time: halts between ticks while interrupts are enabled, spins for the last part */

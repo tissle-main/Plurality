@@ -9,6 +9,7 @@
 #include <plurality/pmm.h>
 #include <plurality/print.h>
 #include <plurality/selftest.h>
+#include <plurality/smp.h>
 #include <plurality/string.h>
 #include <plurality/time.h>
 #include <plurality/vmm.h>
@@ -404,6 +405,82 @@ void selftest_time(void)
     check(time_now_ns() - start >= 20000, "a short sleep waits too");
 
     kprintf("Self-test: time ok (sleep of %d ms took %lu ms by the TSC, %lu ticks)\n", SLEEP_MS, elapsed_ms, ticks);
+}
+
+static uint64_t call_hits[MAX_CPUS];
+static uint64_t read_results[MAX_CPUS];
+
+static void count_call(void *argument)
+{
+    __atomic_add_fetch(&call_hits[cpu_current()->index], (uint64_t)argument, __ATOMIC_RELAXED);
+}
+
+static void read_word(void *address)
+{
+    read_results[cpu_current()->index] = *(volatile uint64_t *)address;
+}
+
+void selftest_smp(void)
+{
+    uint32_t count = cpu_count();
+    check(cpu_current() == cpu_get(0) && cpu_current()->index == 0, "the boot CPU is CPU 0");
+    for(uint32_t first = 0; first < count; first++)
+    {
+        check(cpu_get(first)->online && cpu_get(first)->index == first, "every CPU is online");
+        for(uint32_t second = first + 1; second < count; second++)
+        {
+            check(cpu_get(first)->apic_id != cpu_get(second)->apic_id, "APIC ids differ");
+        }
+    }
+
+    /* Calls reach every other CPU exactly once per call */
+    smp_call_others(count_call, (void *)1);
+    smp_call_others(count_call, (void *)2);
+    for(uint32_t index = 1; index < count; index++)
+    {
+        check(call_hits[index] == 3, "a call runs once on every other CPU");
+    }
+    check(call_hits[0] == 0, "a call does not run on the caller");
+
+    /* Every CPU has its own tick */
+    uint64_t before[MAX_CPUS];
+    for(uint32_t index = 0; index < count; index++)
+    {
+        before[index] = __atomic_load_n(&cpu_get(index)->ticks, __ATOMIC_ACQUIRE);
+    }
+    time_sleep_ns(20 * 1000000ull);
+    for(uint32_t index = 0; index < count; index++)
+    {
+        check(__atomic_load_n(&cpu_get(index)->ticks, __ATOMIC_ACQUIRE) > before[index], "every CPU ticks");
+    }
+
+    /*
+     * TLB shootdown: the other CPUs cache a translation, the page moves to another frame, and they must read the new
+     * frame. Without the shootdown they would still read the old one
+     */
+    uint64_t address = HANDLEGC_LOWER_BASE;
+    uint64_t old_frame = pmm_alloc_page();
+    uint64_t new_frame = pmm_alloc_page();
+    *(uint64_t *)phys_to_virt(old_frame) = 0x01D;
+    *(uint64_t *)phys_to_virt(new_frame) = 0x2E3;
+    vmm_map_page(address, old_frame, VMM_WRITE);
+    smp_call_others(read_word, (void *)address);
+    for(uint32_t index = 1; index < count; index++)
+    {
+        check(read_results[index] == 0x01D, "other CPUs read the mapped frame");
+    }
+    check(vmm_unmap_page(address) == old_frame, "unmap returns the frame");
+    vmm_map_page(address, new_frame, VMM_WRITE);
+    smp_call_others(read_word, (void *)address);
+    for(uint32_t index = 1; index < count; index++)
+    {
+        check(read_results[index] == 0x2E3, "after the shootdown other CPUs read the new frame");
+    }
+    vmm_unmap_page(address);
+    pmm_free_page(old_frame);
+    pmm_free_page(new_frame);
+
+    kprintf("Self-test: SMP ok (%u CPU(s): calls, ticks, TLB shootdown)\n", count);
 }
 
 /* Recursion that the compiler cannot turn into a loop: every frame keeps a buffer alive */

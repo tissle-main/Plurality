@@ -27,6 +27,8 @@ enum
     APIC_EOI = 0x0B0,
     APIC_SPURIOUS = 0x0F0,
     APIC_ERROR_STATUS = 0x280,
+    APIC_COMMAND_LOW = 0x300,
+    APIC_COMMAND_HIGH = 0x310,
     APIC_LVT_TIMER = 0x320,
     APIC_LVT_LINT0 = 0x350,
     APIC_LVT_ERROR = 0x370,
@@ -42,6 +44,8 @@ enum
 #define APIC_LVT_MASKED (1u << 16)
 #define APIC_LVT_PERIODIC (1u << 17)
 #define APIC_DIVIDE_BY_16 0x3u
+#define APIC_COMMAND_PENDING (1u << 12)
+#define APIC_COMMAND_ASSERT (1u << 14)
 
 static volatile uint32_t *registers;
 
@@ -98,11 +102,16 @@ static void apic_error(struct interrupt_frame *frame)
 
 void apic_init(void)
 {
-    pic_disable();
-    interrupt_register(VECTOR_PIC_BASE + 7, pic_spurious);
-    interrupt_register(VECTOR_PIC_BASE + 15, pic_spurious);
-    interrupt_register(VECTOR_APIC_SPURIOUS, apic_spurious);
-    interrupt_register(VECTOR_APIC_ERROR, apic_error);
+    /* The PIC and the handlers are shared: the boot CPU sets them up, the others only enable their own APIC */
+    bool first = registers == NULL;
+    if(first)
+    {
+        pic_disable();
+        interrupt_register(VECTOR_PIC_BASE + 7, pic_spurious);
+        interrupt_register(VECTOR_PIC_BASE + 15, pic_spurious);
+        interrupt_register(VECTOR_APIC_SPURIOUS, apic_spurious);
+        interrupt_register(VECTOR_APIC_ERROR, apic_error);
+    }
 
     if((cpuid(1, 0).edx & (1u << 9)) == 0)
     {
@@ -117,8 +126,9 @@ void apic_init(void)
     {
         write_msr(MSR_APIC_BASE, base | APIC_BASE_ENABLE);
     }
-    if(registers == NULL)
+    if(first)
     {
+        /* Every CPU sees its own local APIC at the same physical address */
         registers = vmm_map_mmio(base & APIC_BASE_ADDRESS, 4096);
     }
 
@@ -132,8 +142,32 @@ void apic_init(void)
     write_register(APIC_SPURIOUS, APIC_SOFTWARE_ENABLE | VECTOR_APIC_SPURIOUS);
     write_register(APIC_EOI, 0);
 
-    kprintf("Local APIC: id %u, version %x, registers at %016lx\n", apic_id(),
-        read_register(APIC_VERSION) & 0xFF, base & APIC_BASE_ADDRESS);
+    if(first)
+    {
+        kprintf("Local APIC: id %u, version %x, registers at %016lx\n", apic_id(),
+            read_register(APIC_VERSION) & 0xFF, base & APIC_BASE_ADDRESS);
+    }
+}
+
+void apic_send_ipi(uint32_t destination, uint8_t vector)
+{
+    /* Interrupts off: a handler on this CPU must not start its own command between the two writes */
+    bool enabled = interrupts_enabled();
+    interrupts_disable();
+    while((read_register(APIC_COMMAND_LOW) & APIC_COMMAND_PENDING) != 0)
+    {
+        cpu_pause();
+    }
+    write_register(APIC_COMMAND_HIGH, destination << 24);
+    write_register(APIC_COMMAND_LOW, APIC_COMMAND_ASSERT | vector);
+    while((read_register(APIC_COMMAND_LOW) & APIC_COMMAND_PENDING) != 0)
+    {
+        cpu_pause();
+    }
+    if(enabled)
+    {
+        interrupts_enable();
+    }
 }
 
 void apic_eoi(void)

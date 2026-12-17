@@ -34,6 +34,8 @@ enum
 
     /* Device interrupts. The local APIC delivers by priority class (vector / 16): the timer is above the devices */
     VECTOR_TIMER = 0xD0,
+    /* Calls from other CPUs (smp_call_others, TLB shootdown): above the timer */
+    VECTOR_CALL = 0xF0,
     /* The legacy PIC is remapped here and masked; only its spurious interrupts (IRQ 7 and 15) can still arrive */
     VECTOR_PIC_BASE = 0xE0,
     VECTOR_APIC_ERROR = 0xFE,
@@ -63,6 +65,9 @@ void interrupt_register(uint64_t vector, interrupt_handler handler);
 
 /* Fills the IDT with the stubs of all 256 vectors and loads it on the calling CPU */
 void idt_init(void);
+
+/* Loads the IDT that idt_init filled (the other CPUs share it) */
+void idt_load(void);
 
 /* Called by the stubs with interrupts disabled. Returns to the interrupted code if the frame was handled */
 void interrupt_dispatch(struct interrupt_frame *frame);

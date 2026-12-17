@@ -26,6 +26,9 @@ void selftest_kheap(void);
 /* Time: monotonic, sleep, the tick against the TSC. Runs with interrupts enabled */
 void selftest_time(void);
 
+/* Other CPUs: online with their own ticks, calls to them, TLB shootdown seen by them */
+void selftest_smp(void);
+
 /*
  * Built with -DPLURALITY_CRASH_TEST=N ("make test-crash"): crashes on purpose, to check that the kernel prints the dump
  * and stops instead of rebooting. 1: an unexpected #UD. 2: a page fault on an unmapped stack, which the CPU cannot

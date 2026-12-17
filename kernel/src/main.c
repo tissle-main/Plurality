@@ -10,6 +10,7 @@
 #include <plurality/print.h>
 #include <plurality/selftest.h>
 #include <plurality/serial.h>
+#include <plurality/smp.h>
 #include <plurality/time.h>
 #include <plurality/vmm.h>
 #include <plurality/x86_64/apic.h>
@@ -53,6 +54,14 @@ static volatile struct limine_executable_address_request executable_address_requ
 {
     .id = LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
     .revision = 0,
+};
+
+__attribute__((used, section(".limine_requests")))
+static volatile struct limine_mp_request mp_request =
+{
+    .id = LIMINE_MP_REQUEST_ID,
+    .revision = 0,
+    .flags = 0,     /* xAPIC: no x2APIC unless the firmware already uses it */
 };
 
 __attribute__((used, section(".limine_requests_start")))
@@ -145,11 +154,16 @@ static uint64_t to_mib(uint64_t pages)
 }
 
 /*
- * Second half of the boot, on a kernel stack and the kernel's page tables. Nothing of the bootloader is used from here:
- * its memory is reclaimed first
+ * Second half of the boot, on a kernel stack and the kernel's page tables. The other CPUs start first: they are parked
+ * in bootloader memory. Then that memory is reclaimed, and nothing of the bootloader is used from there on
  */
 __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
 {
+    apic_init();
+    time_init();
+    interrupts_enable();
+    smp_start(mp_request.response);
+
     uint64_t reclaimed = 0;
     for(uint64_t index = 0; index < memmap_copy_count; index++)
     {
@@ -164,11 +178,8 @@ __attribute__((noreturn)) static void kmain_on_kernel_stack(void)
     selftest_pmm();
     selftest_vmm();
     selftest_kheap();
-
-    apic_init();
-    time_init();
-    interrupts_enable();
     selftest_time();
+    selftest_smp();
 
 #ifdef PLURALITY_CRASH_TEST
     /* After every part a crash test may use */
@@ -186,7 +197,7 @@ void kmain(void)
     kprintf("\nPlurality: kernel started\n");
 
     /* First, so that any fault below prints a dump instead of a triple fault and a reboot */
-    gdt_init();
+    cpu_init_boot();
     idt_init();
     selftest_exceptions();
 
@@ -221,5 +232,7 @@ void kmain(void)
     vmm_init(memmap_request.response, executable_address_request.response);
     kprintf("Page tables: switched to the kernel's own (root %016lx)\n", vmm_root());
 
-    switch_stack_and_call(kernel_stack_allocate(), kmain_on_kernel_stack);
+    uint64_t stack_top = kernel_stack_allocate();
+    cpu_set_boot_stack(stack_top);
+    switch_stack_and_call(stack_top, kmain_on_kernel_stack);
 }

@@ -20,5 +20,8 @@ void kvprintf(const char *text, va_list arguments);
 __attribute__((format(printf, 3, 4))) size_t ksnprintf(char *buffer, size_t capacity, const char *text, ...);
 size_t kvsnprintf(char *buffer, size_t capacity, const char *text, va_list arguments);
 
+/* kprintf without the lock that keeps CPUs apart: for panics and exception dumps, which must print anyway */
+__attribute__((format(printf, 1, 2))) void kprintf_panic(const char *text, ...);
+
 /* Prints the message and stops this CPU */
 __attribute__((noreturn, format(printf, 1, 2))) void panic(const char *text, ...);

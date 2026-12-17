@@ -8,6 +8,7 @@
 #include <plurality/memory.h>
 #include <plurality/pmm.h>
 #include <plurality/print.h>
+#include <plurality/smp.h>
 #include <plurality/spinlock.h>
 #include <plurality/string.h>
 #include <plurality/vmm.h>
@@ -227,6 +228,11 @@ void vmm_map_large_page(uint64_t virtual_address, uint64_t physical, unsigned fl
 }
 
 /* Clears the leaf of the expected level and returns its frame; 0 if nothing is mapped */
+static void invalidate_page(void *address)
+{
+    invlpg((uint64_t)address);
+}
+
 static uint64_t unmap_one(uint64_t virtual_address, int expected_level)
 {
     spinlock_lock(&lock);
@@ -245,6 +251,14 @@ static uint64_t unmap_one(uint64_t virtual_address, int expected_level)
         invlpg(virtual_address);
     }
     spinlock_unlock(&lock);
+    if(physical != 0)
+    {
+        /*
+         * TLB shootdown: the frame is reused only after no CPU can still reach it through a stale entry. One
+         * invlpg also drops a 2 MiB entry. One call per page for now; batching comes when decommit gets hot
+         */
+        smp_call_others(invalidate_page, (void *)virtual_address);
+    }
     return physical;
 }
 

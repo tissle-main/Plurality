@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 /*
  * Segment selectors. User data comes before user code: the order sysret expects
  * (it loads SS from STAR + 8 and CS from STAR + 16)
@@ -24,5 +26,34 @@ enum
     IST_MACHINE_CHECK = 3,
 };
 
-/* Loads the GDT and the TSS of the calling CPU and reloads the segment registers */
-void gdt_init(void);
+enum
+{
+    IST_STACK_COUNT = 3,
+    IST_STACK_SIZE = 16 * 1024,
+    GDT_ENTRY_COUNT = 7,
+};
+
+/* 64-bit task state segment: only the stack pointers matter in long mode */
+struct __attribute__((packed)) tss
+{
+    uint32_t reserved0;
+    uint64_t rsp[3];
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t io_map_base;
+};
+
+/* Every CPU has its own GDT and TSS: a busy TSS cannot be loaded by a second CPU */
+struct gdt_cpu
+{
+    uint64_t gdt[GDT_ENTRY_COUNT];
+    struct tss tss;
+};
+
+/* Loads the GDT and the TSS of the calling CPU, with the given IST stack tops, and reloads the segment registers */
+void gdt_init(struct gdt_cpu *cpu, const uint64_t ist_tops[IST_STACK_COUNT]);
+
+/* gdt_init for the boot CPU, with static IST stacks (it runs before the kernel heap exists) */
+void gdt_init_boot(struct gdt_cpu *cpu);

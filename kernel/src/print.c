@@ -5,6 +5,10 @@
 #include <plurality/io.h>
 #include <plurality/print.h>
 #include <plurality/serial.h>
+#include <plurality/spinlock.h>
+
+/* Whole kprintf calls do not mix between CPUs. panic does not take it: it must print even if the lock is held */
+static struct spinlock print_lock = SPINLOCK_INIT;
 
 /*
  * One formatter for every destination: the serial log (kprintf) and buffers (ksnprintf). A sink receives the characters;
@@ -248,10 +252,25 @@ static void format(struct sink *sink, const char *text, va_list arguments)
     }
 }
 
-void kvprintf(const char *text, va_list arguments)
+static void print_unlocked(const char *text, va_list arguments)
 {
     struct sink sink = { .put = put_serial };
     format(&sink, text, arguments);
+}
+
+void kprintf_panic(const char *text, ...)
+{
+    va_list arguments;
+    va_start(arguments, text);
+    print_unlocked(text, arguments);
+    va_end(arguments);
+}
+
+void kvprintf(const char *text, va_list arguments)
+{
+    spinlock_lock(&print_lock);
+    print_unlocked(text, arguments);
+    spinlock_unlock(&print_lock);
 }
 
 void kprintf(const char *text, ...)
@@ -284,11 +303,11 @@ size_t ksnprintf(char *buffer, size_t capacity, const char *text, ...)
 
 void panic(const char *text, ...)
 {
-    kprintf("\nPANIC: ");
+    kprintf_panic("\nPANIC: ");
     va_list arguments;
     va_start(arguments, text);
-    kvprintf(text, arguments);
+    print_unlocked(text, arguments);
     va_end(arguments);
-    kprintf("\n");
+    kprintf_panic("\n");
     cpu_halt_forever();
 }

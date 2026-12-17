@@ -76,7 +76,7 @@ static bool in_kernel_image(uint64_t address)
  */
 static void print_backtrace(uint64_t rip, uint64_t rbp)
 {
-    kprintf("Backtrace:\n  %016lx\n", rip);
+    kprintf_panic("Backtrace:\n  %016lx\n", rip);
     for(int depth = 0; depth < 32; depth++)
     {
         if(rbp == 0 || (rbp & 7) != 0 || rbp < 0xFFFF800000000000)
@@ -89,14 +89,14 @@ static void print_backtrace(uint64_t rip, uint64_t rbp)
         {
             return;
         }
-        kprintf("  %016lx\n", return_address);
+        kprintf_panic("  %016lx\n", return_address);
         rbp = frame[0];
     }
 }
 
 static void print_page_fault(uint64_t error_code, uint64_t cr2)
 {
-    kprintf("Address %016lx: %s, %s, %s%s%s\n", cr2,
+    kprintf_panic("Address %016lx: %s, %s, %s%s%s\n", cr2,
         (error_code & 1) != 0 ? "protection violation" : "page not present",
         (error_code & 2) != 0 ? "write" : "read",
         (error_code & 4) != 0 ? "user mode" : "kernel mode",
@@ -109,18 +109,18 @@ __attribute__((noreturn)) static void exception_panic(const struct interrupt_fra
     uint64_t cr2 = read_cr2();
     const char *name = frame->vector < EXCEPTION_COUNT && exception_names[frame->vector] != NULL
         ? exception_names[frame->vector] : "Unexpected interrupt";
-    kprintf("\nPANIC: %s (vector %lu, error code 0x%lx)\n", name, frame->vector, frame->error_code);
+    kprintf_panic("\nPANIC: %s (vector %lu, error code 0x%lx)\n", name, frame->vector, frame->error_code);
     if(frame->vector == VECTOR_PAGE_FAULT)
     {
         print_page_fault(frame->error_code, cr2);
     }
-    kprintf("RIP %016lx  CS %04lx  RFLAGS %016lx\n", frame->rip, frame->cs, frame->rflags);
-    kprintf("RSP %016lx  SS %04lx\n", frame->rsp, frame->ss);
-    kprintf("RAX %016lx  RBX %016lx  RCX %016lx  RDX %016lx\n", frame->rax, frame->rbx, frame->rcx, frame->rdx);
-    kprintf("RSI %016lx  RDI %016lx  RBP %016lx\n", frame->rsi, frame->rdi, frame->rbp);
-    kprintf("R8  %016lx  R9  %016lx  R10 %016lx  R11 %016lx\n", frame->r8, frame->r9, frame->r10, frame->r11);
-    kprintf("R12 %016lx  R13 %016lx  R14 %016lx  R15 %016lx\n", frame->r12, frame->r13, frame->r14, frame->r15);
-    kprintf("CR0 %016lx  CR2 %016lx  CR3 %016lx  CR4 %016lx\n", read_cr0(), cr2, read_cr3(), read_cr4());
+    kprintf_panic("RIP %016lx  CS %04lx  RFLAGS %016lx\n", frame->rip, frame->cs, frame->rflags);
+    kprintf_panic("RSP %016lx  SS %04lx\n", frame->rsp, frame->ss);
+    kprintf_panic("RAX %016lx  RBX %016lx  RCX %016lx  RDX %016lx\n", frame->rax, frame->rbx, frame->rcx, frame->rdx);
+    kprintf_panic("RSI %016lx  RDI %016lx  RBP %016lx\n", frame->rsi, frame->rdi, frame->rbp);
+    kprintf_panic("R8  %016lx  R9  %016lx  R10 %016lx  R11 %016lx\n", frame->r8, frame->r9, frame->r10, frame->r11);
+    kprintf_panic("R12 %016lx  R13 %016lx  R14 %016lx  R15 %016lx\n", frame->r12, frame->r13, frame->r14, frame->r15);
+    kprintf_panic("CR0 %016lx  CR2 %016lx  CR3 %016lx  CR4 %016lx\n", read_cr0(), cr2, read_cr3(), read_cr4());
     print_backtrace(frame->rip, frame->rbp);
     panic("stopped after %s", name);
 }

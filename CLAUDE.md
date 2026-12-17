@@ -25,6 +25,7 @@
 - `make test-crash` — ядра, що падають навмисно (`-DPLURALITY_CRASH_TEST=N`, `selftest_crash`): мусять надрукувати дамп
   і зупинитися, а не перезавантажитися. Збираються в `build/crashN`.
 - `make test-large-memory` — те саме, що `make test`, на 6 ГіБ (пам'ять вище 4 ГіБ). `BOOT_TEST_MEMORY` задає пам'ять.
+- `make test-cpus` — 1 і 16 ядер (типово тести йдуть на 4; `BOOT_TEST_CPUS`).
 - `make limine` — бінарний реліз Limine у `third_party/limine` (версія — `LIMINE_VERSION` у `Makefile`; каталог не в git).
 
 ## Стиль коду
@@ -43,5 +44,7 @@
   Рядки в буфер — `ksnprintf`.
 - Переривання ввімкнені після `time_init`. Обробник (`interrupt_register`) не бере lock'ів і сам шле `apic_eoi`.
   Час — `time.h` (`time_now_ns` з TSC, тики 1000 Гц, `time_sleep_ns`). Регістри пристроїв — `vmm_map_mmio`.
+- Багатоядерність — `smp.h`: `cpu_current()`, `smp_call_others` (лише з увімкненими перериваннями). Будь-який unmap
+  робить TLB shootdown. Обробники переривань і функції `smp_call_others` не беруть lock'ів і не друкують.
 - Ядро — кільце 0 цілком, як у Singularity: прапорця «user» у відображеннях немає.
 - Інструкції, що мають падати в тестах, — на асемблері з фіксованими регістрами: довжина інструкції має бути відома.

@@ -4,24 +4,10 @@
 #include <plurality/x86_64/cpu.h>
 #include <plurality/x86_64/gdt.h>
 
-/* 64-bit task state segment: only the stack pointers matter in long mode */
-struct __attribute__((packed)) tss
-{
-    uint32_t reserved0;
-    uint64_t rsp[3];
-    uint64_t reserved1;
-    uint64_t ist[7];
-    uint64_t reserved2;
-    uint16_t reserved3;
-    uint16_t io_map_base;
-};
-
 _Static_assert(sizeof(struct tss) == 104, "TSS layout");
 
 enum
 {
-    IST_STACK_SIZE = 16 * 1024,
-    IST_STACK_COUNT = 3,
     TSS_TYPE_AVAILABLE = 0x89,  /* present, 64-bit TSS, available */
 };
 
@@ -31,10 +17,8 @@ enum
 #define DESCRIPTOR_USER_DATA 0x00CFF2000000FFFFull      /* present, ring 3, data, writable */
 #define DESCRIPTOR_USER_CODE 0x00AFFA000000FFFFull      /* present, ring 3, code, readable; L */
 
-/* One CPU for now: per-CPU GDT and TSS come with the other CPUs (stage 6) */
-static struct tss tss;
-static uint64_t gdt[7];
-static _Alignas(16) uint8_t ist_stacks[IST_STACK_COUNT][IST_STACK_SIZE];
+/* IST stacks of the boot CPU: it loads its GDT before the kernel heap exists */
+static _Alignas(16) uint8_t boot_ist_stacks[IST_STACK_COUNT][IST_STACK_SIZE];
 
 /* A TSS descriptor takes two GDT slots: the base address does not fit in one */
 static void set_tss_descriptor(uint64_t *slot, const struct tss *segment)
@@ -49,24 +33,36 @@ static void set_tss_descriptor(uint64_t *slot, const struct tss *segment)
     slot[1] = base >> 32;
 }
 
-void gdt_init(void)
+void gdt_init_boot(struct gdt_cpu *cpu)
 {
+    uint64_t tops[IST_STACK_COUNT];
+    for(int index = 0; index < IST_STACK_COUNT; index++)
+    {
+        tops[index] = (uint64_t)&boot_ist_stacks[index][IST_STACK_SIZE];
+    }
+    gdt_init(cpu, tops);
+}
+
+void gdt_init(struct gdt_cpu *cpu, const uint64_t ist_tops[IST_STACK_COUNT])
+{
+    uint64_t *gdt = cpu->gdt;
+    struct tss *tss = &cpu->tss;
     for(int index = 0; index < IST_STACK_COUNT; index++)
     {
         /* Stacks grow down: the slot holds the end of the stack */
-        tss.ist[index] = (uint64_t)&ist_stacks[index][IST_STACK_SIZE];
+        tss->ist[index] = ist_tops[index];
     }
     /* No I/O permission bitmap: the base points past the segment limit */
-    tss.io_map_base = sizeof(tss);
+    tss->io_map_base = sizeof(*tss);
 
     gdt[0] = 0;
     gdt[GDT_KERNEL_CODE / 8] = DESCRIPTOR_KERNEL_CODE;
     gdt[GDT_KERNEL_DATA / 8] = DESCRIPTOR_KERNEL_DATA;
     gdt[GDT_USER_DATA / 8] = DESCRIPTOR_USER_DATA;
     gdt[GDT_USER_CODE / 8] = DESCRIPTOR_USER_CODE;
-    set_tss_descriptor(&gdt[GDT_TSS / 8], &tss);
+    set_tss_descriptor(&gdt[GDT_TSS / 8], tss);
 
-    struct descriptor_table_register gdtr = { .limit = sizeof(gdt) - 1, .base = (uint64_t)gdt };
+    struct descriptor_table_register gdtr = { .limit = sizeof(cpu->gdt) - 1, .base = (uint64_t)gdt };
     __asm__ volatile(
         "lgdt %0\n"
         /* CS can be reloaded only by a far jump or return */

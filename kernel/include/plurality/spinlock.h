@@ -5,8 +5,9 @@
 #include <plurality/io.h>
 
 /*
- * Test-and-test-and-set spinlock for short sections of the kernel. Does not touch the interrupt flag: the kernel runs
- * with interrupts off for now (stage 5 adds the variant that saves and restores it)
+ * Test-and-test-and-set spinlock for short sections of the kernel. Does not touch the interrupt flag, so an interrupt
+ * handler must never take one. A CPU that waits here keeps taking interrupts: calls from other CPUs
+ * (smp_call_others) are served while it spins. The variant that disables interrupts comes with the scheduler
  */
 struct spinlock
 {

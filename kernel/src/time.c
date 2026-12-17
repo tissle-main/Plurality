@@ -3,6 +3,7 @@
 
 #include <plurality/io.h>
 #include <plurality/print.h>
+#include <plurality/smp.h>
 #include <plurality/time.h>
 #include <plurality/x86_64/apic.h>
 #include <plurality/x86_64/cpu.h>
@@ -28,7 +29,6 @@ static uint64_t apic_timer_hz;
 static uint64_t tsc_start;
 /* Nanoseconds per TSC cycle in 32.32 fixed point */
 static uint64_t ns_per_tsc_fixed;
-static uint64_t ticks;
 
 /* Starts channel 2 in mode 0 (interrupt on terminal count): the output goes high after "count" periods */
 static void pit_start(uint16_t count)
@@ -97,7 +97,8 @@ static void timer_tick(struct interrupt_frame *frame)
 {
     (void)frame;
     /* One writer (this CPU), readers on any CPU */
-    __atomic_store_n(&ticks, ticks + 1, __ATOMIC_RELEASE);
+    struct cpu *cpu = cpu_current();
+    __atomic_store_n(&cpu->ticks, cpu->ticks + 1, __ATOMIC_RELEASE);
     apic_eoi();
 }
 
@@ -118,7 +119,7 @@ void time_init(void)
     tsc_start = read_tsc();
 
     interrupt_register(VECTOR_TIMER, timer_tick);
-    apic_timer_set((uint32_t)(apic_timer_hz / TIME_TICK_HZ), true, false);
+    time_start_tick();
 
     kprintf("Time: TSC %lu.%03lu MHz (%s), APIC timer %lu.%03lu MHz, tick %d Hz\n",
         tsc_hz / 1000000, tsc_hz / 1000 % 1000, time_tsc_invariant() ? "invariant" : "not invariant",
@@ -132,9 +133,15 @@ uint64_t time_now_ns(void)
     return (uint64_t)(((unsigned __int128)cycles * ns_per_tsc_fixed) >> 32);
 }
 
+void time_start_tick(void)
+{
+    /* The APIC timers of all CPUs run from the same bus clock: the calibration of the boot CPU holds */
+    apic_timer_set((uint32_t)(apic_timer_hz / TIME_TICK_HZ), true, false);
+}
+
 uint64_t time_ticks(void)
 {
-    return __atomic_load_n(&ticks, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&cpu_current()->ticks, __ATOMIC_ACQUIRE);
 }
 
 void time_sleep_ns(uint64_t nanoseconds)
