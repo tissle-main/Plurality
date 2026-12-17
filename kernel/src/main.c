@@ -5,7 +5,10 @@
 
 #include <plurality/io.h>
 #include <plurality/print.h>
+#include <plurality/selftest.h>
 #include <plurality/serial.h>
+#include <plurality/x86_64/gdt.h>
+#include <plurality/x86_64/interrupts.h>
 
 /*
  * Requests to Limine. The bootloader finds them between the start and end markers and fills the responses
@@ -104,6 +107,14 @@ void kmain(void)
 {
     serial_init();
     kprintf("\nPlurality: kernel started\n");
+
+    /* First, so that any fault below prints a dump instead of a triple fault and a reboot */
+    gdt_init();
+    idt_init();
+    selftest_exceptions();
+#ifdef PLURALITY_CRASH_TEST
+    selftest_crash(PLURALITY_CRASH_TEST);
+#endif
 
     uint64_t revision = loaded_base_revision();
     if(revision < MINIMAL_BASE_REVISION)

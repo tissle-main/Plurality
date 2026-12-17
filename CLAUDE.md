@@ -21,11 +21,17 @@
 
 - `make` — ядро `build/plurality.elf` і образ `build/plurality.iso` (BIOS + UEFI).
 - `make run` / `make run-uefi` — QEMU, послідовний порт у термінал.
-- `make test` — завантаження без вікна, перевірка логу послідовного порту (`tools/boot-test.sh`).
+- `make test` — завантаження без вікна, перевірка логу послідовного порту (`tools/boot-test.sh`), BIOS і UEFI.
+- `make test-crash` — ядра, що падають навмисно (`-DPLURALITY_CRASH_TEST=N`, `selftest_crash`): мусять надрукувати дамп
+  і зупинитися, а не перезавантажитися. Збираються в `build/crashN`.
 - `make limine` — бінарний реліз Limine у `third_party/limine` (версія — `LIMINE_VERSION` у `Makefile`; каталог не в git).
 
 ## Стиль коду
 
 - C17, freestanding: без libc, без SSE/FPU у ядрі (`-mgeneral-regs-only`), без red zone, `-mcmodel=kernel`.
 - Дужки з нового рядка; `if(`/`while(`/`for(` без пробілу — як у прототипі.
-- Заголовки — `kernel/include/plurality/`, джерела — `kernel/src/`. Файли — LF, UTF-8 без BOM.
+- Заголовки — `kernel/include/plurality/`, джерела — `kernel/src/`; залежне від архітектури — у підкаталогах `x86_64/`.
+  Файли — LF, UTF-8 без BOM.
+- Самоперевірки (`selftest.c`) виконуються на кожному завантаженні до того, як від перевіреної частини щось залежить;
+  невдача — `panic`, і `make test` її бачить. Очікуваний виняток — через `exception_expect(vector, skip)`.
+- Інструкції, що мають падати в тестах, — на асемблері з фіксованими регістрами: довжина інструкції має бути відома.

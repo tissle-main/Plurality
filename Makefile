@@ -22,18 +22,20 @@ CFLAGS := --target=x86_64-unknown-none-elf -std=c17 -O2 -g \
 	-fno-omit-frame-pointer -march=x86-64 -mgeneral-regs-only -mno-red-zone -mcmodel=kernel \
 	-isystem $(shell $(CC) -print-resource-dir)/include \
 	-Ikernel/include -I$(LIMINE_PROTOCOL_DIR)/include \
-	-MMD -MP
+	-MMD -MP $(EXTRA_CFLAGS)
 LDFLAGS := -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 -T kernel/linker.ld
 
-SOURCES := $(shell find kernel/src -name '*.c')
-OBJECTS := $(SOURCES:kernel/src/%.c=$(BUILD)/obj/%.o)
+SOURCES := $(shell find kernel/src -name '*.c' -o -name '*.S')
+OBJECTS := $(patsubst kernel/src/%,$(BUILD)/obj/%.o,$(SOURCES))
 
 QEMU := qemu-system-x86_64
 QEMU_FLAGS := -M q35 -m 512M -smp 4 -no-reboot -no-shutdown
 
-.PHONY: all limine run run-uefi test clean distclean
+.PHONY: all iso limine run run-uefi test test-crash clean distclean
 
 all: $(ISO)
+
+iso: $(ISO)
 
 limine: $(LIMINE_DIR)/limine $(LIMINE_PROTOCOL_DIR)/include/limine.h
 
@@ -49,7 +51,11 @@ $(LIMINE_PROTOCOL_DIR)/include/limine.h:
 	git -C $(LIMINE_PROTOCOL_DIR) fetch -q --depth 1 $(LIMINE_PROTOCOL_URL) $(LIMINE_PROTOCOL_COMMIT)
 	git -C $(LIMINE_PROTOCOL_DIR) checkout -q FETCH_HEAD
 
-$(BUILD)/obj/%.o: kernel/src/%.c | $(LIMINE_PROTOCOL_DIR)/include/limine.h
+$(BUILD)/obj/%.c.o: kernel/src/%.c | $(LIMINE_PROTOCOL_DIR)/include/limine.h
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/obj/%.S.o: kernel/src/%.S
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -78,6 +84,15 @@ run-uefi: $(ISO)
 test: $(ISO)
 	tools/boot-test.sh $(ISO) bios
 	tools/boot-test.sh $(ISO) uefi $(OVMF)
+
+# Kernels that crash on purpose (see selftest_crash): each must print the dump and stop instead of rebooting
+test-crash:
+	$(MAKE) BUILD=$(BUILD)/crash1 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=1 iso
+	BOOT_TEST_EXPECT="PANIC: stopped after Invalid opcode" BOOT_TEST_FAIL="Plurality: boot complete" \
+		tools/boot-test.sh $(BUILD)/crash1/plurality.iso bios
+	$(MAKE) BUILD=$(BUILD)/crash2 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=2 iso
+	BOOT_TEST_EXPECT="PANIC: stopped after Double fault" BOOT_TEST_FAIL="Plurality: boot complete" \
+		tools/boot-test.sh $(BUILD)/crash2/plurality.iso bios
 
 clean:
 	rm -rf $(BUILD)

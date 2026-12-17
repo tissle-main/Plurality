@@ -1,0 +1,62 @@
+#pragma once
+
+#include <stdint.h>
+
+/* Exception vectors of x86-64 */
+enum
+{
+    VECTOR_DIVIDE_ERROR = 0,
+    VECTOR_DEBUG = 1,
+    VECTOR_NMI = 2,
+    VECTOR_BREAKPOINT = 3,
+    VECTOR_OVERFLOW = 4,
+    VECTOR_BOUND_RANGE = 5,
+    VECTOR_INVALID_OPCODE = 6,
+    VECTOR_DEVICE_NOT_AVAILABLE = 7,
+    VECTOR_DOUBLE_FAULT = 8,
+    VECTOR_INVALID_TSS = 10,
+    VECTOR_SEGMENT_NOT_PRESENT = 11,
+    VECTOR_STACK_FAULT = 12,
+    VECTOR_GENERAL_PROTECTION = 13,
+    VECTOR_PAGE_FAULT = 14,
+    VECTOR_X87_FLOATING_POINT = 16,
+    VECTOR_ALIGNMENT_CHECK = 17,
+    VECTOR_MACHINE_CHECK = 18,
+    VECTOR_SIMD_FLOATING_POINT = 19,
+    VECTOR_VIRTUALIZATION = 20,
+    VECTOR_CONTROL_PROTECTION = 21,
+    VECTOR_HYPERVISOR_INJECTION = 28,
+    VECTOR_VMM_COMMUNICATION = 29,
+    VECTOR_SECURITY = 30,
+
+    VECTOR_COUNT = 256,
+    EXCEPTION_COUNT = 32,
+};
+
+/*
+ * State saved on interrupt entry, lowest address first: the general registers pushed by the stub
+ * (interrupts.S), the vector and error code (0 for vectors without one), then the frame pushed by the CPU
+ */
+struct interrupt_frame
+{
+    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
+    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
+    uint64_t vector;
+    uint64_t error_code;
+    uint64_t rip, cs, rflags, rsp, ss;
+};
+
+/* Fills the IDT with the stubs of all 256 vectors and loads it on the calling CPU */
+void idt_init(void);
+
+/* Called by the stubs with interrupts disabled. Returns to the interrupted code if the frame was handled */
+void interrupt_dispatch(struct interrupt_frame *frame);
+
+/*
+ * Self-tests of the kernel: the next exception with this vector is expected. The handler records it and resumes
+ * "skip" bytes after the faulting instruction instead of panicking
+ */
+void exception_expect(uint64_t vector, uint64_t skip);
+
+/* True if the expected exception happened since exception_expect; its error code and CR2 at that moment */
+int exception_expected_hit(uint64_t *error_code, uint64_t *cr2);
