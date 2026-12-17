@@ -3,27 +3,21 @@
 
 /*
  * The four functions a freestanding compiler may call on its own (struct copies, zeroing).
- * Simple byte loops for now: the kernel does not copy much yet
+ * memcpy and memset use "rep movsb/stosb": fast on every x86-64 since Ivy Bridge (ERMSB), and the kernel zeroes
+ * whole 2 MiB pages
  */
 
 void *memcpy(void *restrict destination, const void *restrict source, size_t count)
 {
-    uint8_t *to = destination;
-    const uint8_t *from = source;
-    for(size_t index = 0; index < count; index++)
-    {
-        to[index] = from[index];
-    }
+    void *to = destination;
+    __asm__ volatile("rep movsb" : "+D"(to), "+S"(source), "+c"(count) : : "memory");
     return destination;
 }
 
 void *memset(void *destination, int value, size_t count)
 {
-    uint8_t *to = destination;
-    for(size_t index = 0; index < count; index++)
-    {
-        to[index] = (uint8_t)value;
-    }
+    void *to = destination;
+    __asm__ volatile("rep stosb" : "+D"(to), "+c"(count) : "a"(value) : "memory");
     return destination;
 }
 

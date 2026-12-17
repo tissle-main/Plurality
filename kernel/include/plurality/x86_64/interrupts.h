@@ -54,8 +54,10 @@ void interrupt_dispatch(struct interrupt_frame *frame);
 
 /*
  * Self-tests of the kernel: the next exception with this vector is expected. The handler records it and resumes
- * "skip" bytes after the faulting instruction instead of panicking
+ * "skip" bytes after the faulting instruction instead of panicking. With EXCEPTION_RESUME_RETURN it returns to the
+ * caller instead, as if the faulting code were a function that executed "ret" (for a call to a non-executable page)
  */
+#define EXCEPTION_RESUME_RETURN UINT64_MAX
 void exception_expect(uint64_t vector, uint64_t skip);
 
 /* True if the expected exception happened since exception_expect; its error code and CR2 at that moment */

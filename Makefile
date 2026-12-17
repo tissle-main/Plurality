@@ -101,6 +101,9 @@ test-crash:
 	$(MAKE) BUILD=$(BUILD)/crash3 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=3 iso
 	BOOT_TEST_EXPECT="PANIC: pmm: double free" BOOT_TEST_FAIL="Plurality: boot complete" \
 		tools/boot-test.sh $(BUILD)/crash3/plurality.iso bios
+	$(MAKE) BUILD=$(BUILD)/crash4 EXTRA_CFLAGS=-DPLURALITY_CRASH_TEST=4 iso
+	BOOT_TEST_EXPECT="PANIC: stopped after Double fault" BOOT_TEST_FAIL="Plurality: boot complete" \
+		tools/boot-test.sh $(BUILD)/crash4/plurality.iso bios
 
 clean:
 	rm -rf $(BUILD)

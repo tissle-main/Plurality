@@ -133,6 +133,13 @@ void interrupt_dispatch(struct interrupt_frame *frame)
         expected.hit = true;
         expected.error_code = frame->error_code;
         expected.cr2 = read_cr2();
+        if(expected.skip == EXCEPTION_RESUME_RETURN)
+        {
+            /* Pop the return address the call pushed */
+            frame->rip = *(const uint64_t *)frame->rsp;
+            frame->rsp += 8;
+            return;
+        }
         /* Faults point at the faulting instruction, traps (breakpoint) already past it */
         frame->rip += expected.skip;
         return;

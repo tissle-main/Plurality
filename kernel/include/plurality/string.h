@@ -1,0 +1,9 @@
+#pragma once
+
+#include <stddef.h>
+
+/* The memory functions of string.c; the compiler may also call them on its own */
+void *memcpy(void *restrict destination, const void *restrict source, size_t count);
+void *memset(void *destination, int value, size_t count);
+void *memmove(void *destination, const void *source, size_t count);
+int memcmp(const void *left, const void *right, size_t count);

@@ -72,6 +72,36 @@ static const struct region *find_region(uint64_t physical)
     return NULL;
 }
 
+/*
+ * Adds a region and merges touching ones: a 2 MiB frame may span two regions that meet (usable memory next to reclaimed
+ * bootloader memory), and the checks on free look for the frame inside one region
+ */
+static void add_region(uint64_t base, uint64_t end)
+{
+    if(region_count == MAX_REGIONS)
+    {
+        panic("pmm: more than %d regions", MAX_REGIONS);
+    }
+    regions[region_count++] = (struct region){ .base = base, .end = end };
+    bool merged = true;
+    while(merged)
+    {
+        merged = false;
+        for(int first = 0; first < region_count && !merged; first++)
+        {
+            for(int second = 0; second < region_count && !merged; second++)
+            {
+                if(first != second && regions[first].end == regions[second].base)
+                {
+                    regions[first].end = regions[second].end;
+                    regions[second] = regions[--region_count];
+                    merged = true;
+                }
+            }
+        }
+    }
+}
+
 int pmm_owns(uint64_t physical)
 {
     return find_region(physical) != NULL;
@@ -83,6 +113,16 @@ void pmm_init(const struct limine_memmap_response *memmap)
     for(uint64_t index = 0; index < memmap->entry_count; index++)
     {
         const struct limine_memmap_entry *entry = memmap->entries[index];
+        if(entry->type == LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE)
+        {
+            /* Not managed yet, but the bitmap must cover it for pmm_reclaim */
+            uint64_t end = align_down(entry->base + entry->length, PAGE_SIZE);
+            if(end > highest)
+            {
+                highest = end;
+            }
+            continue;
+        }
         if(entry->type != LIMINE_MEMMAP_USABLE)
         {
             continue;
@@ -93,11 +133,7 @@ void pmm_init(const struct limine_memmap_response *memmap)
         {
             continue;
         }
-        if(region_count == MAX_REGIONS)
-        {
-            panic("pmm: more than %d usable regions", MAX_REGIONS);
-        }
-        regions[region_count++] = (struct region){ .base = base, .end = end };
+        add_region(base, end);
         if(end > highest)
         {
             highest = end;
@@ -147,6 +183,42 @@ void pmm_init(const struct limine_memmap_response *memmap)
     {
         free_pages += (uint64_t)__builtin_popcountll(bitmap[word]);
     }
+}
+
+uint64_t pmm_reclaim(uint64_t base, uint64_t length)
+{
+    uint64_t start = align_up(base, PAGE_SIZE);
+    uint64_t end = align_down(base + length, PAGE_SIZE);
+    if(end <= start)
+    {
+        return 0;
+    }
+    if(end / PAGE_SIZE > word_count * BITS_PER_WORD)
+    {
+        panic("pmm: reclaimed memory %016lx-%016lx is past the bitmap", start, end);
+    }
+    spinlock_lock(&lock);
+    add_region(start, end);
+    uint64_t added = 0;
+    for(uint64_t page = start / PAGE_SIZE; page < end / PAGE_SIZE; page++)
+    {
+        /* Frame 0 stays used: address 0 means "no memory" */
+        if(page == 0)
+        {
+            continue;
+        }
+        if(is_free(page))
+        {
+            spinlock_unlock(&lock);
+            panic("pmm: reclaimed frame %016lx is already free", page * PAGE_SIZE);
+        }
+        mark_free(page);
+        added++;
+    }
+    managed_pages += end / PAGE_SIZE - start / PAGE_SIZE;
+    free_pages += added;
+    spinlock_unlock(&lock);
+    return added;
 }
 
 uint64_t pmm_alloc_page(void)

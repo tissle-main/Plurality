@@ -22,17 +22,23 @@ SECTIONS
         KEEP(*(.limine_requests_end))
     } :limine_requests
 
+    /* Section bounds: the kernel maps every section with its own permissions (vmm.c) */
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    kernel_text_start = .;
     .text : {
         *(.text .text.*)
     } :text
+    kernel_text_end = .;
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    kernel_rodata_start = .;
     .rodata : {
         *(.rodata .rodata.*)
     } :rodata
+    kernel_rodata_end = .;
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
+    kernel_data_start = .;
     .data : {
         *(.data .data.*)
     } :data

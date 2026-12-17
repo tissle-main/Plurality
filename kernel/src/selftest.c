@@ -1,10 +1,13 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include <plurality/kstack.h>
+#include <plurality/layout.h>
 #include <plurality/memory.h>
 #include <plurality/pmm.h>
 #include <plurality/print.h>
 #include <plurality/selftest.h>
+#include <plurality/vmm.h>
 #include <plurality/x86_64/cpu.h>
 #include <plurality/x86_64/interrupts.h>
 
@@ -17,6 +20,15 @@ enum
     LENGTH_UD2 = 2,             /* 0f 0b */
     LENGTH_LOAD_RAX = 3,        /* movq (%rax), %rax: 48 8b 00 */
     LENGTH_DIV_RCX = 3,         /* divq %rcx: 48 f7 f1 */
+    LENGTH_STORE_CL = 2,        /* movb %cl, (%rax): 88 08 */
+};
+
+/* Page fault error code bits */
+enum
+{
+    PF_PRESENT = 1 << 0,
+    PF_WRITE = 1 << 1,
+    PF_INSTRUCTION_FETCH = 1 << 4,
 };
 
 /* Non-canonical: bits 63..47 differ, so the access faults with #GP before any page walk */
@@ -155,6 +167,132 @@ void selftest_pmm(void)
     kprintf("Self-test: physical memory ok (%lu frames of 4 KiB, %lu of 2 MiB)\n", taken, large_count);
 }
 
+/* Reads one byte; a fault must be expected by the caller */
+static void probe_read(uint64_t address)
+{
+    __asm__ volatile("movq (%%rax), %%rax" : "+a"(address) : : "memory");
+}
+
+/* Writes one byte (the value already there would be fine, but a fault is expected) */
+static void probe_write(uint64_t address)
+{
+    __asm__ volatile("movb %%cl, (%%rax)" : : "a"(address), "c"(0) : "memory");
+}
+
+/* Expects a page fault on a read or write of the address, with the given error code bits */
+static void expect_page_fault(uint64_t address, bool write, uint64_t error_bits, const char *what)
+{
+    uint64_t error_code;
+    uint64_t cr2;
+    exception_expect(VECTOR_PAGE_FAULT, write ? LENGTH_STORE_CL : LENGTH_LOAD_RAX);
+    write ? probe_write(address) : probe_read(address);
+    check(exception_expected_hit(&error_code, &cr2), what);
+    check(cr2 == address, "the page fault reports the address");
+    check((error_code & (PF_PRESENT | PF_WRITE | PF_INSTRUCTION_FETCH)) == error_bits, what);
+}
+
+/* "ret": the test calls it on a page without the execute permission */
+static uint8_t return_instruction[16] = { 0xC3 };
+
+void selftest_vmm(void)
+{
+    uint64_t physical;
+    unsigned flags;
+    bool large;
+
+    /* Kernel sections */
+    check(vmm_translate((uint64_t)&selftest_vmm, &physical, &flags, &large), "kernel text is mapped");
+    check(flags == VMM_EXECUTE, "kernel text is executable and not writable");
+    expect_page_fault((uint64_t)&selftest_vmm, true, PF_PRESENT | PF_WRITE, "a write to the kernel text faults");
+    static const char constant[] = "read-only";
+    check(vmm_translate((uint64_t)constant, &physical, &flags, &large) && flags == 0, "kernel rodata is read-only");
+    expect_page_fault((uint64_t)constant, true, PF_PRESENT | PF_WRITE, "a write to the kernel rodata faults");
+    check(vmm_translate((uint64_t)return_instruction, &physical, &flags, &large) && flags == VMM_WRITE,
+        "kernel data is writable and not executable");
+
+    uint64_t error_code;
+    uint64_t cr2;
+    uint64_t target = (uint64_t)return_instruction;
+    exception_expect(VECTOR_PAGE_FAULT, EXCEPTION_RESUME_RETURN);
+    __asm__ volatile("call *%%rax"
+        : "+a"(target)
+        :
+        : "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "memory");
+    check(exception_expected_hit(&error_code, &cr2), "a call into kernel data faults");
+    check(cr2 == (uint64_t)return_instruction && (error_code & PF_INSTRUCTION_FETCH) != 0,
+        "the fault is an instruction fetch from the data");
+
+    /* Nothing below NULL_GUARD_END and in the gap of the higher half */
+    check(!vmm_translate(0, &physical, &flags, &large), "the null page is not mapped");
+    expect_page_fault(0, false, 0, "a read of address 0 faults");
+    expect_page_fault(NULL_GUARD_END - 8, false, 0, "a read near address 0 faults");
+
+    /* Direct map: a frame of the allocator is reachable at its HHDM address */
+    uint64_t frame = pmm_alloc_page();
+    check(vmm_translate((uint64_t)phys_to_virt(frame) + 123, &physical, &flags, &large) && physical == frame + 123,
+        "the direct map maps physical memory at the HHDM offset");
+    check((flags & VMM_EXECUTE) == 0, "the direct map is not executable");
+    pmm_free_page(frame);
+
+    /* Commit and decommit of 4 KiB pages in the lower space of HandleGC */
+    const uint64_t small_size = 16 * PAGE_SIZE;
+    uint64_t free_before = pmm_free_page_count();
+    for(int round = 0; round < 2; round++)
+    {
+        check(vmm_commit(HANDLEGC_LOWER_BASE, small_size, VMM_WRITE), "4 KiB pages can be committed");
+        uint64_t *words = (uint64_t *)HANDLEGC_LOWER_BASE;
+        for(uint64_t index = 0; index < small_size / sizeof(uint64_t); index++)
+        {
+            check(words[index] == 0, "committed memory is zeroed");
+            words[index] = index;
+        }
+        for(uint64_t offset = 0; offset < small_size; offset += PAGE_SIZE)
+        {
+            check(vmm_translate(HANDLEGC_LOWER_BASE + offset, &physical, &flags, &large) && !large && flags == VMM_WRITE,
+                "a committed page is a writable 4 KiB page");
+        }
+        vmm_decommit(HANDLEGC_LOWER_BASE, small_size);
+        expect_page_fault(HANDLEGC_LOWER_BASE, false, 0, "a decommitted page faults");
+        if(round == 0)
+        {
+            /* The page tables created by the first round stay */
+            free_before = pmm_free_page_count();
+        }
+    }
+    check(pmm_free_page_count() == free_before, "decommit returns every frame");
+
+    /* 2 MiB pages, as the handle table will use them */
+    check(vmm_commit_large(HANDLEGC_UPPER_BASE, 2 * LARGE_PAGE_SIZE, VMM_WRITE), "2 MiB pages can be committed");
+    check(vmm_translate(HANDLEGC_UPPER_BASE + LARGE_PAGE_SIZE + 4096, &physical, &flags, &large) && large,
+        "a committed 2 MiB page is mapped as one page");
+    check(physical % LARGE_PAGE_SIZE == 4096, "the offset inside a 2 MiB page is kept");
+    volatile uint8_t *last = (volatile uint8_t *)(HANDLEGC_UPPER_BASE + 2 * LARGE_PAGE_SIZE - 1);
+    check(*last == 0, "a committed 2 MiB page is zeroed");
+    *last = 0xAB;
+    check(*last == 0xAB, "a committed 2 MiB page is writable");
+    vmm_decommit(HANDLEGC_UPPER_BASE, 2 * LARGE_PAGE_SIZE);
+    check(!vmm_translate(HANDLEGC_UPPER_BASE, &physical, &flags, &large), "a decommitted 2 MiB page is not mapped");
+
+    /* The boot continues on a kernel stack with a guard page */
+    uint64_t rsp;
+    __asm__ volatile("movq %%rsp, %0" : "=r"(rsp));
+    check(kernel_stack_contains(rsp), "the kernel runs on a kernel stack");
+
+    kprintf("Self-test: virtual memory ok (permissions, null page, direct map, 4 KiB and 2 MiB commit)\n");
+}
+
+/* Recursion that the compiler cannot turn into a loop: every frame keeps a buffer alive */
+__attribute__((noinline)) static uint64_t overflow_stack(uint64_t depth)
+{
+    volatile uint8_t buffer[512];
+    buffer[0] = (uint8_t)depth;
+    if(depth == UINT64_MAX)
+    {
+        return 0;
+    }
+    return overflow_stack(depth + 1) + buffer[0];
+}
+
 void selftest_crash(int kind)
 {
     switch(kind)
@@ -175,6 +313,10 @@ void selftest_crash(int kind)
             pmm_free_page(frame);
             break;
         }
+        case 4:
+            kprintf("Crash test: overflow of the kernel stack\n");
+            overflow_stack(0);
+            break;
         default:
             panic("unknown crash test %d", kind);
     }
