@@ -31,6 +31,7 @@ struct hgc_config hgc_config_default(void)
     return (struct hgc_config){
         .lower_space_size = (uint64_t)4096 * 25000,
         .allocation_region_size = (uint64_t)4096 * 250,
+        .large_object_threshold = 256 * 1024,
         .mutator_count = 2,
         .mark_batch_bytes = 256 * 1024,
         .global_heap_dead_percent = 25,
@@ -53,6 +54,7 @@ static bool config_valid(const struct hgc_config *config)
         && config->lower_space_size <= HANDLEGC_LOWER_SIZE
         && config->mutator_count >= 1 && config->mutator_count <= HGC_CHUNK_COUNT
         && align_up(globals, HGC_PAGE_SIZE) + HGC_BITMAP_SIZE <= HGC_TABLE_OFFSET
+        && config->large_object_threshold >= HGC_OBJECT_HEADER_SIZE
         && config->mark_batch_bytes > 0 && config->global_heap_dead_percent > 0
         && (config->gc_cpu == THREAD_ANY_CPU || config->gc_cpu < cpu_count());
 }

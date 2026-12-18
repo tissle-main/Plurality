@@ -176,6 +176,13 @@ void hgc_delete(struct hgc_hardware_thread *self, uint64_t *handle)
             continue;
         }
         struct hgc_object_header *header = (struct hgc_object_header *)(value & HGC_ADDRESS_MASK);
+        if(hgc_in_unmanaged(header))
+        {
+            /* A large object: the GC frees its block once the block is on the dead stack */
+            __atomic_and_fetch(&header->raw, ~HGC_OBJECT_ALIVE, __ATOMIC_RELAXED);
+            hgc_unmanaged_delete(header);
+            break;
+        }
         /* Counted before the header goes dead: after that the GC may reclaim the object */
         if((uint64_t)((uint8_t *)header - hgc.lower_start)
             < __atomic_load_n(&hgc.globals->global_heap_size, __ATOMIC_ACQUIRE))

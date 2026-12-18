@@ -83,6 +83,69 @@ static void check_objects(uint8_t *start, uint8_t *end, struct walk_totals *tota
     }
 }
 
+/* The unmanaged heap: blocks tile it, neighbours know each other, free blocks are merged and listed, dead ones stacked */
+static void check_unmanaged(struct walk_totals *totals)
+{
+    uint64_t free_listed = 0;
+    for(struct hgc_block *block = hgc.free_blocks; block != NULL; block = block->next)
+    {
+        check((block->size & HGC_BLOCK_USED) == 0 && (block->next == NULL || block->next->prev == block),
+            "the free list links free blocks both ways");
+        free_listed++;
+    }
+    uint64_t dead_stacked = 0;
+    for(struct hgc_block *block = hgc.dead_blocks; block != NULL; block = block->next)
+    {
+        check((block->size & HGC_BLOCK_USED) != 0, "the dead stack holds used blocks");
+        dead_stacked++;
+    }
+    uint8_t *top = hgc.unmanaged_start + hgc.unmanaged_top;
+    uint64_t previous = 0;
+    uint64_t free_count = 0;
+    uint64_t dead_count = 0;
+    struct hgc_block *last = NULL;
+    for(uint8_t *at = hgc.unmanaged_start; at < top;)
+    {
+        struct hgc_block *block = (struct hgc_block *)at;
+        uint64_t length = hgc_block_length(block->size);
+        check(length >= HGC_PAGE_SIZE && length % HGC_PAGE_SIZE == 0 && length <= (uint64_t)(top - at),
+            "block lengths tile the unmanaged heap");
+        check(block->previous == previous, "a block knows the size word of the block below");
+        if((block->size & HGC_BLOCK_USED) == 0)
+        {
+            check(previous == 0 || (previous & HGC_BLOCK_USED) != 0, "free blocks are merged");
+            check(mapped(at) && (block->committed != 0 || length == HGC_PAGE_SIZE || !mapped(at + HGC_PAGE_SIZE)),
+                "a decommitted free block keeps only its header page");
+            check(block->committed != 0 || at + length < top, "a decommitted free block is not at the top");
+            free_count++;
+        }
+        else
+        {
+            struct hgc_object_header *header = (struct hgc_object_header *)(at + HGC_BLOCK_HEADER_SIZE);
+            check(header->length >= HGC_OBJECT_HEADER_SIZE
+                && HGC_BLOCK_HEADER_SIZE + header->length <= length, "a large object fits in its block");
+            check(mapped(at + length - 1), "a used block is committed");
+            if(hgc_object_alive(header))
+            {
+                check(*hgc_handle_at(header->handle_index) == (uint64_t)header,
+                    "the handle of an alive large object points to it without flags");
+                totals->alive++;
+            }
+            else
+            {
+                dead_count++;
+            }
+        }
+        previous = block->size;
+        last = block;
+        at += length;
+    }
+    check(last == hgc.unmanaged_last, "the last block is known");
+    check(free_count == free_listed, "every free block is in the free list");
+    check(dead_count == dead_stacked, "every dead large object waits on the dead stack");
+    check(hgc.unmanaged_top == hgc.unmanaged_size || !mapped(top), "nothing above the top is committed");
+}
+
 static void check_invariants(void)
 {
     struct walk_totals totals = { 0, 0 };
@@ -108,6 +171,7 @@ static void check_invariants(void)
         retired += state == HGC_REGION_RETIRED;
     }
     check(retired == hgc.globals->retired_region_count, "the retired region count is exact");
+    check_unmanaged(&totals);
     uint64_t handles = 0;
     for(uint32_t index = 0; index < hgc_table_committed_handles(); index++)
     {
@@ -118,7 +182,9 @@ static void check_invariants(void)
         }
         handles++;
         struct hgc_object_header *header = (struct hgc_object_header *)value;
-        check((uint8_t *)header >= hgc.lower_start && (uint8_t *)header < hgc_lower_end(), "a handle points into a heap");
+        check(((uint8_t *)header >= hgc.lower_start && (uint8_t *)header < hgc_lower_end())
+            || ((uint8_t *)header >= hgc.unmanaged_start + HGC_BLOCK_HEADER_SIZE
+                && (uint8_t *)header < hgc.unmanaged_start + hgc.unmanaged_top), "a handle points into a heap");
         check(hgc_object_alive(header) && header->handle_index == index, "a handle points to its alive object");
     }
     check(handles == totals.alive, "every alive object has exactly one handle");
@@ -398,6 +464,127 @@ static void long_writer_body(struct hgc_hardware_thread *self, void *argument)
     hgc_safepoint(self);
 }
 
+/* The unmanaged heap: large objects, deletion through the GC, merging, reuse, the space given back */
+
+static bool large_zeroed(uint64_t *handle, uint32_t size)
+{
+    struct hgc_access access = hgc_begin(handle);
+    bool zero = access.counted == NULL;
+    for(uint32_t index = 0; index < size / 8; index++)
+    {
+        zero &= ((uint64_t *)access.data)[index] == 0;
+    }
+    hgc_end(access);
+    return zero;
+}
+
+static void fill_large(uint64_t *handle, uint32_t size)
+{
+    struct hgc_access access = hgc_begin(handle);
+    memset(access.data, 0xA5, size);
+    uint64_t index = hgc_handle_index(handle);
+    ((uint64_t *)access.data)[0] = index;
+    ((uint64_t *)access.data)[size / 8 - 1] = ~index;
+    hgc_end(access);
+}
+
+static uint64_t block_bytes(uint32_t size)
+{
+    return align_up(HGC_BLOCK_HEADER_SIZE + align_up(HGC_OBJECT_HEADER_SIZE + size, 8), HGC_PAGE_SIZE);
+}
+
+static void test_large(void)
+{
+    struct hgc_config config = small_config();
+    config.large_object_threshold = 32 * 1024;
+    uint64_t free_pages = pmm_free_page_count();
+    check(hgc_init(&config) == HGC_OK, "init");
+    struct hgc_hardware_thread *self = hgc_get_hardware_thread(0);
+    struct hgc_block *first = (struct hgc_block *)hgc.unmanaged_start;
+    enum hgc_status status;
+
+    /* The threshold counts the object header; an object that does not fit in a region is large too */
+    uint64_t *small = hgc_new(self, 32 * 1024 - HGC_OBJECT_HEADER_SIZE, &status);
+    check(status == HGC_OK && !hgc_in_unmanaged(header_of(small)), "an object at the threshold stays in a region");
+    enum { A = 32 * 1024 - 8, B = 1024 * 1024, C = 3 * 1024 * 1024 + 100 };
+    uint64_t *a = hgc_new(self, A, &status);
+    check(status == HGC_OK && (uint8_t *)header_of(a) == (uint8_t *)first + HGC_BLOCK_HEADER_SIZE,
+        "an object above the threshold starts the unmanaged heap");
+    uint64_t *b = hgc_new(self, B, &status);
+    uint64_t *c = hgc_new(self, C, &status);
+    struct hgc_block *block_b = hgc_block_of(header_of(b));
+    check(status == HGC_OK && (uint8_t *)block_b == (uint8_t *)first + block_bytes(A)
+        && hgc.unmanaged_top == block_bytes(A) + block_bytes(B) + block_bytes(C), "large objects lie one after another");
+    check(header_of(c)->length == align_up(HGC_OBJECT_HEADER_SIZE + C, 8) && hgc_object_alive(header_of(c)),
+        "a large object has the usual header");
+    check(large_zeroed(a, A) && large_zeroed(b, B) && large_zeroed(c, C), "large objects are zeroed, fast path access");
+    fill_large(a, A);
+    fill_large(b, B);
+    fill_large(c, C);
+    check_invariants();
+
+    /* A deletion only stacks the block; the GC frees it and keeps it committed for reuse */
+    hgc_delete(self, b);
+    check(*b == 0 && hgc.dead_blocks == block_b, "a deleted large object waits for the GC");
+    check_invariants();
+    check(hgc_collect_unmanaged() == 1 && hgc.free_blocks == block_b && block_b->committed != 0
+        && mapped((uint8_t *)block_b + HGC_PAGE_SIZE), "a freed block stays committed");
+    check(data_intact(a, A) && data_intact(c, C), "the neighbours keep their data");
+    hgc_delete(self, a);
+    check(hgc_collect_unmanaged() == 1 && hgc.free_blocks == first && first->next == NULL
+        && hgc_block_length(first->size) == block_bytes(A) + block_bytes(B), "free neighbours merge");
+    check_invariants();
+
+    /* First fit splits the free block; the old bytes of a committed block are cleared */
+    enum { D = 40 * 1024 };
+    uint64_t *d = hgc_new(self, D, &status);
+    check(status == HGC_OK && (uint8_t *)header_of(d) == (uint8_t *)first + HGC_BLOCK_HEADER_SIZE,
+        "a free block is reused first");
+    check(large_zeroed(d, D), "a reused block is zeroed");
+    fill_large(d, D);
+    struct hgc_block *rest = hgc.free_blocks;
+    check(rest == (struct hgc_block *)((uint8_t *)first + block_bytes(D)) && rest->committed != 0,
+        "the rest of the block stays free and committed");
+    check_invariants();
+
+    /* After the delay the body goes back; a free block at the top goes back whole */
+    hgc.config.decommit_delay_ms = 0;
+    check(hgc_decommit_free_blocks(false) == 1 && rest->committed == 0 && mapped(rest)
+        && !mapped((uint8_t *)rest + HGC_PAGE_SIZE), "after the delay a free block keeps only its header page");
+    check_invariants();
+    hgc_delete(self, c);
+    check(hgc_collect_unmanaged() == 1 && hgc.unmanaged_top == block_bytes(D) && hgc.free_blocks == NULL
+        && hgc.unmanaged_last == hgc_block_of(header_of(d)) && !mapped(rest), "a free block at the top gives its space back");
+    check(data_intact(d, D), "the block below keeps its data");
+    hgc_delete(self, d);
+    check(hgc_collect_unmanaged() == 1 && hgc.unmanaged_top == 0 && hgc.unmanaged_last == NULL && !mapped(first),
+        "the heap shrinks to nothing");
+    check_invariants();
+
+    check(hgc_new(self, UINT32_MAX - 8, &status) == NULL && status == HGC_TOO_LARGE, "a length over 32 bits is too large");
+    hgc_shutdown();
+    check(pmm_free_page_count() + 16 >= free_pages, "shutdown gives the memory back");
+
+    /*
+     * Without a GC thread a failed commit is out of memory, and the frames committed so far go back. Last: the page
+     * tables built for the attempt stay (the vmm keeps them), so the frames are not compared after it
+     */
+    if(pmm_free_page_count() * HGC_PAGE_SIZE < (uint64_t)UINT32_MAX - 64)
+    {
+        config.decommit_delay_ms = 0;
+        check(hgc_init(&config) == HGC_OK, "init");
+        self = hgc_get_hardware_thread(0);
+        uint64_t before = pmm_free_page_count();
+        check(hgc_new(self, UINT32_MAX - 64, &status) == NULL && status == HGC_OUT_OF_MEMORY,
+            "no physical memory without a GC is out of memory");
+        hgc_collect_unmanaged();
+        check(hgc.unmanaged_top == 0 && pmm_free_page_count() + 4096 >= before,
+            "a failed large allocation gives its frames back");
+        check_invariants();
+        hgc_shutdown();
+    }
+}
+
 static void test_safepoint_wait(void)
 {
     if(cpu_count() < 2)
@@ -464,11 +651,12 @@ static void stress_body(struct hgc_hardware_thread *self, void *argument)
             uint64_t index = hgc_handle_index(handle);
             uint64_t *data = (uint64_t *)access.data;
             uint64_t sum = 0;
-            for(uint32_t word = 0; word < size / 8; word++)
+            uint32_t words = size / 8 < 512 ? size / 8 : 512;
+            for(uint32_t word = 0; word < words; word++)
             {
                 sum += data[word];
             }
-            /* The whole object is read: a longer access widens the window for a wrong move */
+            /* The object is read, up to 4 KiB of a large one: a longer access widens the window for a wrong move */
             __asm__ volatile("" : : "r"(sum));
             if(data[0] != index || data[size / 8 - 1] != ~index || data[1] != mutator->writes[slot])
             {
@@ -489,6 +677,11 @@ static void stress_body(struct hgc_hardware_thread *self, void *argument)
             mutator->slots[slot] = NULL;
         }
         uint32_t size = (uint32_t)(24 + next_random(&mutator->random) % 2048) & ~7u;
+        if(next_random(&mutator->random) % 256 == 0)
+        {
+            /* A large object, in the unmanaged heap */
+            size = (uint32_t)(64 * 1024 + next_random(&mutator->random) % (1024 * 1024)) & ~7u;
+        }
         enum hgc_status status;
         handle = hgc_new(self, size, &status);
         if(handle == NULL)
@@ -516,6 +709,7 @@ static void stress(const char *name, uint64_t decommit_delay_ms, uint64_t durati
     struct hgc_config config = hgc_config_default();
     config.lower_space_size = (uint64_t)48 << 20;
     config.allocation_region_size = (uint64_t)256 << 10;
+    config.large_object_threshold = 64 * 1024;
     config.mutator_count = count > 1 ? count - 1 : 1;
     config.decommit_delay_ms = (uint32_t)decommit_delay_ms;
     check(hgc_init(&config) == HGC_OK, "init");
@@ -551,9 +745,12 @@ static void stress(const char *name, uint64_t decommit_delay_ms, uint64_t durati
     }
     check_invariants();
     uint64_t moved_heap = hgc.globals->global_heap_size;
-    kprintf("Self-test: handlegc %s: %u mutators, %lu operations in %lu ms, %lu slow accesses, global heap %lu KiB\n",
-        name, config.mutator_count, operations, duration_ns / 1000000, slow, moved_heap / 1024);
+    uint64_t large = hgc_statistics.large_allocations;
+    kprintf("Self-test: handlegc %s: %u mutators, %lu operations in %lu ms, %lu slow accesses, global heap %lu KiB, "
+        "%lu large objects (%lu freed)\n", name, config.mutator_count, operations, duration_ns / 1000000, slow,
+        moved_heap / 1024, large, hgc_statistics.large_frees);
     check(operations > 1000, "the mutators make progress");
+    check(large > 0, "the mutators allocate large objects");
     kfree(mutators);
     hgc_shutdown();
 }
@@ -564,6 +761,7 @@ void selftest_handlegc(void)
     test_allocation();
     test_protocol();
     test_collection();
+    test_large();
     test_safepoint_wait();
     /* Page tables of the spaces and the freed thread stacks are kept for reuse, so frames are compared after a run */
     stress("stress", 1000, 300000000);

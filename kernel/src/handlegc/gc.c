@@ -507,6 +507,8 @@ void hgc_run_cycle(void)
     end_phase(HGC_PHASE_REGIONS, &mark);
     hgc_decommit_free_regions();
     hgc_decommit_free_space_now();
+    /* Freeing large objects is mostly their decommit */
+    hgc_collect_unmanaged();
     end_phase(HGC_PHASE_DECOMMIT, &mark);
     hgc_collect_handle_table();
     end_phase(HGC_PHASE_HANDLES, &mark);

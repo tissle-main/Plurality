@@ -32,6 +32,34 @@ struct thread;
 #define HGC_TABLE_COMMIT_STEP ((uint64_t)2 * 1024 * 1024)
 #define HGC_TABLE_OFFSET HGC_TABLE_COMMIT_STEP
 
+/*
+ * Unmanaged heap: after the handle table, to the end of the upper space. Addresses stay below 2^47, so a handle holds
+ * them. Blocks of whole pages, each with a block header, then the object header the handle points to
+ */
+#define HGC_UNMANAGED_OFFSET (HGC_TABLE_OFFSET + HGC_HANDLE_TABLE_SIZE)
+#define HGC_BLOCK_HEADER_SIZE 48u
+#define HGC_BLOCK_USED ((uint64_t)1 << 63)
+
+/*
+ * MemoryBlockHeader of the prototype's README: the size words are [used | length], length with the header and a
+ * multiple of the page. "previous" is the size word of the block below (0 for the first block), so a freed block
+ * finds its lower neighbour. "next" and "prev" link a free block in the free list; a used block whose object was
+ * deleted is linked by "next" in the stack of dead blocks until the GC frees it. A free block stays committed for
+ * decommit_delay_ms after "freed_ns", as a free region does; "committed" says its body may still hold pages (and old
+ * bytes). The header page of a block is always committed
+ */
+struct hgc_block
+{
+    uint64_t size;
+    uint64_t previous;
+    struct hgc_block *next;
+    struct hgc_block *prev;
+    uint64_t freed_ns;
+    uint64_t committed;
+};
+
+_Static_assert(sizeof(struct hgc_block) == HGC_BLOCK_HEADER_SIZE, "block header layout");
+
 /* Spectre v1: the masks keep a mispredicted index inside the table, so the counts are powers of two */
 _Static_assert((HGC_HANDLE_COUNT & HGC_HANDLE_INDEX_MASK) == 0, "handle count is a power of two");
 _Static_assert((HGC_CHUNK_COUNT & HGC_CHUNK_INDEX_MASK) == 0, "chunk count is a power of two");
@@ -109,6 +137,15 @@ struct hgc_runtime
     uint64_t table_committed;           /* bytes from the start of the table; under table_lock */
     struct spinlock table_lock;
     uint64_t *region_freed_ns;          /* by region index; the GC thread only */
+    /* Unmanaged heap. Everything but the dead stack is under unmanaged_lock */
+    uint8_t *unmanaged_start;
+    uint64_t unmanaged_size;            /* reserved */
+    uint64_t unmanaged_top;             /* bytes in blocks from the start; above it nothing is committed */
+    struct hgc_block *unmanaged_last;   /* the block just below the top, or NULL */
+    struct hgc_block *free_blocks;
+    struct hgc_block *dead_blocks;      /* pushed by the deleting mutators with CAS, taken whole by the GC */
+    bool unmanaged_pressure;            /* a mutator found no memory: the GC decommits free blocks without the delay */
+    struct spinlock unmanaged_lock;
 };
 
 extern struct hgc_runtime hgc;
@@ -196,6 +233,32 @@ bool hgc_return_edge_regions(void);
 void hgc_decommit_region_body(struct hgc_region_header *header);
 void hgc_lock_heaps(void);
 void hgc_unlock_heaps(void);
+
+static inline bool hgc_in_unmanaged(const void *address)
+{
+    return (const uint8_t *)address >= hgc.unmanaged_start
+        && (const uint8_t *)address < hgc.unmanaged_start + hgc.unmanaged_size;
+}
+
+static inline uint64_t hgc_block_length(uint64_t size_word)
+{
+    return size_word & ~HGC_BLOCK_USED;
+}
+
+static inline struct hgc_block *hgc_block_of(const struct hgc_object_header *header)
+{
+    return (struct hgc_block *)((uint8_t *)header - HGC_BLOCK_HEADER_SIZE);
+}
+
+/* unmanaged.c: the unmanaged heap of large objects */
+void hgc_unmanaged_init(void);
+void hgc_unmanaged_release(void);
+struct hgc_object_header *hgc_unmanaged_allocate(uint64_t object_size);
+void hgc_unmanaged_free(struct hgc_object_header *header);
+void hgc_unmanaged_delete(struct hgc_object_header *header);
+void hgc_unmanaged_request_trim(void);
+uint64_t hgc_collect_unmanaged(void);
+uint64_t hgc_decommit_free_blocks(bool all);
 
 /* access.c: the handle protocol */
 bool hgc_try_set_rs(uint64_t *handle, const void *expected);

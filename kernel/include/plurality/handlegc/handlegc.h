@@ -62,6 +62,10 @@ struct hgc_statistics
     uint64_t region_mark_ns;                /* setting RSFlag, without the safepoint waits */
     uint64_t region_move_ns;
     uint64_t region_finish_ns;              /* freeing the region, returning edge regions, waking the mutators */
+    /* Unmanaged heap: large objects allocated by the mutators and freed by the GC */
+    uint64_t large_allocations;
+    uint64_t large_frees;
+    uint64_t large_freed_bytes;
 };
 
 extern struct hgc_statistics hgc_statistics;
@@ -89,7 +93,7 @@ enum hgc_status
     HGC_INVALID_CONFIG,
     HGC_ALREADY_INITIALIZED,
     HGC_OUT_OF_MEMORY,      /* no space even after a full GC cycle, or no GC thread to make space */
-    HGC_TOO_LARGE,          /* the object does not fit in an allocation region: large objects are not supported yet */
+    HGC_TOO_LARGE,          /* the object with its header does not fit in 32 bits of length */
 };
 
 /* GCConfig of the prototype; hgc_config_default gives its defaults */
@@ -97,6 +101,8 @@ struct hgc_config
 {
     uint64_t lower_space_size;                  /* both heaps */
     uint64_t allocation_region_size;            /* with its 8-byte header; a multiple of 4 KiB */
+    uint64_t large_object_threshold;            /* objects (with the header) above it, or not fitting in a region,
+                                                   go to the unmanaged heap and never move */
     uint32_t mutator_count;                     /* hardware threads of the mutators; the GC thread is apart */
     uint32_t mark_batch_bytes;                  /* object bytes marked with RSFlag per safepoint wait */
     uint32_t global_heap_dead_percent;          /* compact the global heap above this share of dead bytes */

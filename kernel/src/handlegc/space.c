@@ -60,6 +60,7 @@ bool hgc_spaces_init(void)
     /* Every chunk is free */
     memset(hgc.handle_bitmap, 0xFF, HGC_BITMAP_SIZE);
 
+    hgc_unmanaged_init();
     uint64_t region_count = hgc.lower_size / config->allocation_region_size + 1;
     hgc.region_freed_ns = kzalloc(region_count * sizeof(uint64_t));
     return hgc.region_freed_ns != NULL;
@@ -70,6 +71,7 @@ void hgc_spaces_release(void)
     vmm_decommit(HANDLEGC_LOWER_BASE, hgc.lower_size);
     /* Globals, bitmap and the 2 MiB pages of the table; the hole between them is skipped */
     vmm_decommit(HANDLEGC_UPPER_BASE, HGC_TABLE_OFFSET + hgc.table_committed);
+    hgc_unmanaged_release();
     kfree(hgc.region_freed_ns);
     hgc.region_freed_ns = NULL;
     hgc.globals = NULL;
@@ -504,15 +506,63 @@ bool hgc_return_edge_regions(void)
     return returned;
 }
 
+/*
+ * A large object in the unmanaged heap (unmanaged.c). Physical memory that runs out is backpressure, as for the
+ * regions: the mutator waits for a GC cycle, which frees the deleted large objects and decommits the free blocks, and
+ * keeps waiting while cycles free some. The block is fresh and committed, so the header is written before the handle publishes it
+ */
+static uint64_t *new_large(struct hgc_hardware_thread *self, uint64_t object_size, enum hgc_status *status)
+{
+    if(object_size > UINT32_MAX)
+    {
+        *status = HGC_TOO_LARGE;
+        return NULL;
+    }
+    bool waited = false;
+    uint64_t freed_mark = 0;
+    struct hgc_object_header *header;
+    for(;;)
+    {
+        header = hgc_unmanaged_allocate(object_size);
+        if(header != NULL)
+        {
+            break;
+        }
+        uint64_t freed = __atomic_load_n(&hgc_statistics.large_frees, __ATOMIC_ACQUIRE);
+        if(!hgc_gc_running() || (waited && freed == freed_mark))
+        {
+            *status = HGC_OUT_OF_MEMORY;
+            return NULL;
+        }
+        /* Free blocks kept committed for reuse go back to the system in the cycle waited for */
+        hgc_unmanaged_request_trim();
+        freed_mark = freed;
+        hgc_wait_for_cycle(self);
+        waited = true;
+    }
+    header->raw = HGC_OBJECT_ALIVE;
+    header->length = (uint32_t)object_size;
+    uint32_t handle_index;
+    if(!allocate_handle(self, header, &handle_index))
+    {
+        hgc_unmanaged_free(header);
+        *status = HGC_OUT_OF_MEMORY;
+        return NULL;
+    }
+    header->handle_index = handle_index;
+    __atomic_add_fetch(&hgc_statistics.large_allocations, 1, __ATOMIC_RELAXED);
+    *status = HGC_OK;
+    return hgc_handle_at(handle_index);
+}
+
 /* ObjectAllocator.Allocate */
 uint64_t *hgc_new(struct hgc_hardware_thread *self, uint32_t size, enum hgc_status *status)
 {
     uint64_t region_size = hgc.config.allocation_region_size;
     uint64_t object_size = align_up((uint64_t)HGC_OBJECT_HEADER_SIZE + size, 8);
-    if(object_size > region_size - HGC_REGION_HEADER_SIZE)
+    if(object_size > hgc.config.large_object_threshold || object_size > region_size - HGC_REGION_HEADER_SIZE)
     {
-        *status = HGC_TOO_LARGE;
-        return NULL;
+        return new_large(self, object_size, status);
     }
     for(;;)
     {
