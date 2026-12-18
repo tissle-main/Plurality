@@ -51,6 +51,8 @@ struct thread
     struct thread *next;            /* run queue */
     struct thread *sleep_next;      /* sleepers of its CPU */
     struct thread *wait_next;       /* waiters of an event or a wait queue */
+    bool (*wait_condition)(void *argument);     /* waitqueue_wait: what the waker checks */
+    void *wait_argument;
     bool in_sleepers;
     struct thread *all_next;        /* every thread except the idle ones */
     struct cpu *cpu;
@@ -110,8 +112,13 @@ struct waitqueue
 
 /*
  * Waits until condition(argument) is true or the timeout passes (0 = no timeout); returns the condition. The condition
- * is checked under the queue lock with interrupts disabled: it must only read memory. Whoever makes it true wakes the
- * queue after the change
+ * is checked under the queue lock with interrupts disabled, by the waiter and by the waker: it must only read memory,
+ * and the argument must stay valid while the thread waits. Whoever makes it true wakes the queue after the change
  */
 bool waitqueue_wait(struct waitqueue *queue, bool (*condition)(void *argument), void *argument, uint64_t timeout_ns);
+
+/*
+ * Wakes the waiters whose condition is true now; the others keep waiting. A wakeup of a thread on another CPU is an
+ * IPI, which the waker pays: a waiter that would only check its condition and sleep again is not woken
+ */
 void waitqueue_wake_all(struct waitqueue *queue);

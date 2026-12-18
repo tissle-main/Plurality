@@ -159,11 +159,11 @@ void apic_send_ipi(uint32_t destination, uint8_t vector)
         cpu_pause();
     }
     write_register(APIC_COMMAND_HIGH, destination << 24);
+    /*
+     * No wait for the delivery after the write (as in Linux): the next command waits before its own write. Under a
+     * hypervisor every access to the APIC is an exit, so a send costs as many exits as it makes accesses
+     */
     write_register(APIC_COMMAND_LOW, APIC_COMMAND_ASSERT | vector);
-    while((read_register(APIC_COMMAND_LOW) & APIC_COMMAND_PENDING) != 0)
-    {
-        cpu_pause();
-    }
     if(enabled)
     {
         interrupts_enable();

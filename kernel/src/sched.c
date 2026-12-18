@@ -446,6 +446,8 @@ bool waitqueue_wait(struct waitqueue *queue, bool (*condition)(void *argument), 
         }
         struct thread *thread = thread_current();
         struct cpu *cpu = thread->cpu;
+        thread->wait_condition = condition;
+        thread->wait_argument = argument;
         thread->wait_next = queue->waiters;
         queue->waiters = thread;
         spinlock_acquire_raw(&cpu->queue_lock);
@@ -479,13 +481,17 @@ void waitqueue_wake_all(struct waitqueue *queue)
 {
     /* Wakes under the queue lock: a waiter that timed out removes itself under it too, so the list stays whole */
     uint64_t flags = spinlock_lock_irqsave(&queue->lock);
-    struct thread *waiter = queue->waiters;
-    queue->waiters = NULL;
-    while(waiter != NULL)
+    struct thread **link = &queue->waiters;
+    while(*link != NULL)
     {
-        struct thread *next = waiter->wait_next;
+        struct thread *waiter = *link;
+        if(!waiter->wait_condition(waiter->wait_argument))
+        {
+            link = &waiter->wait_next;
+            continue;
+        }
+        *link = waiter->wait_next;
         wake(waiter);
-        waiter = next;
     }
     spinlock_unlock_irqrestore(&queue->lock, flags);
 }
